@@ -328,6 +328,16 @@
           <input type="password" id="msgDiscordToken" autocomplete="off" placeholder="paste a token · blank keeps the saved one"></div>
         <div class="field"><label>Allowed Discord user ids (comma-separated)</label>
           <input type="text" id="msgDiscordUsers" placeholder="e.g. 123456789012345678"></div>
+        <div class="field"><label>Her names in server channels (comma-separated)</label>
+          <input type="text" id="msgDiscordNames" placeholder="e.g. Amika, Gemma"></div>
+        <p class="card-hint" style="margin:-4px 0 10px;">Where she listens, one of these names in a message calls
+          her, and in a public channel she is told they are all her. Her bot's own username always counts too.</p>
+        <div class="field"><label>Never say in a public channel (one entry per line) <span class="mono" id="msgNeverSayHint"></span></label>
+          <textarea id="msgNeverSay" rows="3" autocomplete="off" spellcheck="false"
+            placeholder="your name, handles, city, street, employer · blank keeps the saved list"></textarea></div>
+        <p class="card-hint" style="margin:-4px 0 10px;">A line of hers that contains one of these is never posted in a
+          public channel. The saved entries are not shown here; typing replaces the whole list. At least 3 characters
+          each.</p>
         <div style="display:flex; align-items:center; gap:14px; margin-top:10px; flex-wrap:wrap;">
           <label style="display:inline-flex;align-items:center;gap:10px;font-weight:600;">
             <span class="switch"><input type="checkbox" id="msgDiscordOn"><span class="track"></span></span> Enabled

@@ -297,6 +297,23 @@ class SetupSave(unittest.IsolatedAsyncioTestCase):
                              ([1, 2], 60.0, 4))
 
 
+class SetupNamesAndNeverSay(unittest.TestCase):
+    """The Setup page's two list fields: her names as "a, b", never_say as lines, shown only as a count."""
+
+    def test_names_from_a_comma_string_and_never_say_replaced_only_when_lines_are_given(self):
+        cfg = core.default_config()
+        cfg["discord"]["listen"] = core.stored_listen({"enabled": True, "never_say": ["Sam Example", "Springfield"]})
+        cfg = core.apply_update(cfg, {"discord": {"listen": {"nicknames": "Amika, Gemma ,, Gemma4Amika"}}})
+        listen = cfg["discord"]["listen"]
+        self.assertEqual(listen["nicknames"], ["Amika", "Gemma", "Gemma4Amika"])
+        self.assertEqual(listen["never_say"], ["Sam Example", "Springfield"])      # no list given: kept
+        self.assertEqual(core.public_view(cfg)["discord"]["listen"]["never_say"], 2)  # the page sees a count
+        cfg = core.apply_update(cfg, {"discord": {"listen": {"never_say": ["Example Street, Springfield", "sam_ex"]}}})
+        self.assertEqual(cfg["discord"]["listen"]["never_say"], ["Example Street, Springfield", "sam_ex"])
+        cfg = core.apply_update(cfg, {"discord": {"listen": {"never_say": 2}}})     # the count sent back
+        self.assertEqual(len(cfg["discord"]["listen"]["never_say"]), 2)
+
+
 # ───────────────────────────── her words ─────────────────────────────
 class Mentions(unittest.TestCase):
     def test_a_handle_or_a_name_is_a_real_mention_for_a_person_and_stays_plain_text_for_a_bot(self):

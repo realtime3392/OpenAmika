@@ -882,6 +882,18 @@
       $("msg" + cap + "On").checked = !!cfg.enabled;
       $("msg" + cap + "Clear").hidden = !cfg.token_present;
     }
+    const listen = (status.discord || {}).listen || {};
+    $("msgDiscordNames").value = (listen.nicknames || []).join(", ");
+    const saved = Number(listen.never_say) || 0;      // the service sends only how many entries there are
+    $("msgNeverSayHint").textContent = saved ? "(" + saved + " saved)" : "(none saved)";
+    $("msgNeverSay").value = "";
+  }
+  // never_say goes out only when something was typed: a blank box keeps the saved list (it is never shown here).
+  function msgListen() {
+    const listen = { nicknames: $("msgDiscordNames").value };
+    const lines = $("msgNeverSay").value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+    if (lines.length) listen.never_say = lines;
+    return listen;
   }
   async function loadMessengers(fill) {
     try {
@@ -903,7 +915,8 @@
     } catch (error) { toast(String(error.message || error), true); }
   }
   $("msgSave").addEventListener("click", () => msgSave({
-    discord: { token: $("msgDiscordToken").value.trim(), allowed_users: $("msgDiscordUsers").value, enabled: $("msgDiscordOn").checked },
+    discord: { token: $("msgDiscordToken").value.trim(), allowed_users: $("msgDiscordUsers").value, enabled: $("msgDiscordOn").checked,
+               listen: msgListen() },
     telegram: { token: $("msgTelegramToken").value.trim(), allowed_users: $("msgTelegramUsers").value, enabled: $("msgTelegramOn").checked },
   }, "Saved — bots are (re)connecting."));
   $("msgDiscordClear").addEventListener("click", () => msgSave({ discord: { clear_token: true } }, "Discord token forgotten."));
