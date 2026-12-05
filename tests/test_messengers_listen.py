@@ -42,6 +42,11 @@ GUILD = SimpleNamespace(id=500, me=SimpleNamespace(display_name="Amika"))
 SERVER_TAG = re.compile(r"^\[Discord: [^\]]+ \(@[\w.]+\)\] ")
 
 
+def a_message(**fields):
+    """A Discord message as the bot gets it: an ordinary one, from an account, unless a field says otherwise."""
+    return SimpleNamespace(**{"type": service.discord.MessageType.default, "webhook_id": None, **fields})
+
+
 async def settle():
     """Let what a message or a brain event set going finish: the turn worker, a typing indicator closing, a turn
     leaving the outbox. Several loop passes, and 10 ms is not always that many (Windows timers tick at 15.6 ms)."""
@@ -143,17 +148,17 @@ class ServerChannel(unittest.IsolatedAsyncioTestCase):
         return None
 
     async def say(self, author, text, *, at=None, answer_at=None, mentions=(), reply_to=None, dm=False,
-                  channel=None, guild=GUILD, quick="", answer="mm"):
+                  channel=None, guild=GUILD, quick="", answer="mm", **fields):
         """One message into the channel (or a DM, or another `channel` of `guild`); she answers every turn she
         is sent with `answer` (after the quick line `quick`, if given), at answer_at if given. Returns the
-        brain turns it caused; the message itself is kept as self.said."""
+        brain turns it caused; the message itself is kept as self.said. `fields` are further fields of the
+        message: its `type`, a `webhook_id`."""
         if at is not None:
             self.now = at
         before = len(self.brain.sent)
-        message = SimpleNamespace(author=author, content=text, guild=None if dm else guild,
-                                  channel=FakeChannel(99, "dm") if dm else channel or self.channel,
-                                  mentions=list(mentions),
-                                  reference=SimpleNamespace(resolved=reply_to) if reply_to else None)
+        message = a_message(author=author, content=text, guild=None if dm else guild,
+                            channel=FakeChannel(99, "dm") if dm else channel or self.channel, mentions=list(mentions),
+                            reference=SimpleNamespace(resolved=reply_to) if reply_to else None, **fields)
         message.to_reference = lambda **how: SimpleNamespace(to=message, **how)
         self.said = message
         await self.bot.client.events["on_message"](message)
@@ -211,7 +216,7 @@ class Dropped(ServerChannel):
         self.assertEqual(self.channel.sent, [])
 
     async def test_a_dropped_reply_frees_her_for_the_next_message(self):
-        message = SimpleNamespace(author=FRIEND, content=f"<@{HER.id}> first", guild=GUILD, channel=self.channel,
+        message = a_message(author=FRIEND, content=f"<@{HER.id}> first", guild=GUILD, channel=self.channel,
                                   mentions=[HER], reference=None)
         await self.bot.client.events["on_message"](message)
         await settle()
