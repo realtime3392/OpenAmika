@@ -50,6 +50,8 @@ INSTRUCTION_END = "以及你的想法和动作。"
 REFLECTION_CLOSING_START = "请按上面约定的格式输出"
 DEEP_HISTORY_HEADER = "[之前的对话]"
 SURFACE_HISTORY_HEADER = "[最近对话]"
+SELF_INITIATED_CUE = "（轮到你主动开口了——下面这些是你想说的，用你自己的话自然讲出来、别照着背：By the way, I tried the café.）"
+CHAT_RULE_PHRASES = ("一字不差", "自言自语都写进", "我心想，不要打引号")
 
 
 def _t(n, user, deep_raw, surface="", mode="think", **extra):
@@ -372,6 +374,46 @@ class PromptAssemblyTests(unittest.TestCase):
         self.assertEqual(parts["system"].count(REFLECTION_CLOSING_START), 1)
         self.assertIn(DEEP_REQUEST, parts["system"])
         self.assertLess(parts["system"].index(DEEP_REQUEST), parts["system"].rindex(REFLECTION_CLOSING_START))
+
+    # ------------------------------------------- what she quotes is posted to the chat
+    def _deep_on(self, channel, *, self_initiated=False, blurt=None, interrupt=False):
+        self.ns["_CURRENT_CHANNEL"] = channel
+        self.addCleanup(self.ns.__setitem__, "_CURRENT_CHANNEL", "")
+        if not self_initiated:
+            return self.deep(blurt=blurt, interrupt=interrupt)
+        self._set()
+        self.state["turns"][-1].update(user="", f_user_text="", open_cue=SELF_INITIATED_CUE)
+        return self.ns["build_messages"]("", **self._lang_kwargs())
+
+    def test_text_channels_tell_her_quoted_text_is_posted(self):
+        for channel in ("discord", "telegram"):
+            for self_initiated in (False, True):
+                parts = self._deep_on(channel, self_initiated=self_initiated)
+                instruction_line = non_empty_lines(parts["system"])[-2]
+                for phrase in CHAT_RULE_PHRASES:
+                    self.assertIn(phrase, instruction_line, f"{channel} self_initiated={self_initiated}")
+                    self.assertNotIn(phrase, parts["system_static"], "rule must stay out of the cached prefix")
+                self.assertEqual(parts["system_static"], self._deep_on("")["system_static"], channel)
+        self.assertIn(SELF_INITIATED_CUE, self._deep_on("discord", self_initiated=True)["system_dynamic"])
+
+    def test_stage_deep_instructions_are_unchanged(self):
+        expected = {
+            (None, False): "回复你想说的话（如果你想说），说出口的话打上引号、前面带上[register_emotion]语气标签，以及你的想法和动作。",
+            (BLURT, False): "接着你刚刚已经脱口而出的话，继续回复你想说的话（如果你想继续说），说出口的话打上引号、前面带上[register_emotion]语气标签，以及你的想法和动作。",
+            (None, True): "回应对方突然的打断（如果你想说），可以顺着对方的打断说，也可以继续补完你本来想说但没说完的话；说出口的话打上引号、前面带上[register_emotion]语气标签，以及你的想法和动作。",
+            (BLURT, True): "接着你刚刚已经脱口而出的话，继续回应对方突然的打断（如果你想继续说），可以顺着对方的打断说，也可以补完你本来想说但没说完的话；说出口的话打上引号、前面带上[register_emotion]语气标签，以及你的想法和动作。",
+        }
+        for (blurt, interrupt), line in expected.items():
+            parts = self._deep_on("", blurt=blurt, interrupt=interrupt)
+            self.assertTrue(non_empty_lines(parts["system"])[-2].strip().endswith(line), line)
+            for phrase in CHAT_RULE_PHRASES:
+                self.assertNotIn(phrase, parts["system"])
+
+    def test_surface_is_not_given_the_chat_rule(self):
+        self.ns["_CURRENT_CHANNEL"] = "discord"
+        self.addCleanup(self.ns.__setitem__, "_CURRENT_CHANNEL", "")
+        for phrase in CHAT_RULE_PHRASES:
+            self.assertNotIn(phrase, self.surface()["system"])
 
 
 if __name__ == "__main__":

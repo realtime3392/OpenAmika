@@ -1,15 +1,21 @@
 """OpenAmika messengers — the parts with no network in them.
 
 Config (config/messengers.json: tokens, allow-lists, the last chat she talked in), her words as plain text,
-splitting a long reply to a platform's message limit, and what each brain event means for a text channel.
-service.py wires these to the brain, Discord and Telegram; tests/test_messengers.py covers this file.
+splitting a long reply to a platform's message limit, what each brain event means for a text channel, and
+how she hears a Discord server channel she listens in (addressed, continuing, overheard).
+service.py wires these to the brain, Discord and Telegram; tests/test_messengers.py and
+tests/test_messengers_listen.py cover this file.
 """
 from __future__ import annotations
 
+import dataclasses
+import enum
 import json
 import os
 import re
 import tempfile
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,6 +57,10 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
             cfg[platform]["enabled"] = bool(block.get("enabled"))
             cfg[platform]["token"] = str(block.get("token") or "").strip()
             cfg[platform]["allowed_users"] = parse_ids(block.get("allowed_users"))
+            if block.get("owner"):             # whose messages are simply "his"; everyone else is named to her
+                cfg[platform]["owner"] = str(block["owner"]).strip()
+            if platform == "discord" and isinstance(block.get("listen"), dict):
+                cfg[platform]["listen"] = listen_block(listen_settings(block["listen"]))
     state = raw.get("state")
     if isinstance(state, dict) and isinstance(state.get("last_chat"), dict):
         cfg["state"]["last_chat"] = dict(state["last_chat"])
@@ -89,7 +99,8 @@ def parse_ids(value) -> list:
 
 def apply_update(cfg: dict, update: dict) -> dict:
     """A new config from the Setup page's form. Per platform: `enabled`, `allowed_users`, and `token` only
-    when a non-empty one was typed (a blank field keeps the saved token; `clear_token` removes it)."""
+    when a non-empty one was typed (a blank field keeps the saved token; `clear_token` removes it).
+    Discord also takes `listen`: only the fields given change (and only those in `listen.chime`)."""
     out = json.loads(json.dumps(cfg))
     for platform in PLATFORMS:
         block = update.get(platform) if isinstance(update, dict) else None
@@ -105,6 +116,11 @@ def apply_update(cfg: dict, update: dict) -> dict:
             target["token"] = token
         if block.get("clear_token"):
             target["token"] = ""
+        if platform == "discord" and isinstance(block.get("listen"), dict):
+            saved = target.get("listen") or listen_block(ListenSettings())
+            given = block["listen"]
+            chime = {**saved["chime"], **given["chime"]} if isinstance(given.get("chime"), dict) else saved["chime"]
+            target["listen"] = listen_block(listen_settings({**saved, **given, "chime": chime}))
         if not target["token"]:
             target["enabled"] = False      # nothing to connect with
     return out
@@ -123,6 +139,7 @@ def public_view(cfg: dict) -> dict:
         view[platform] = {"enabled": bool(block.get("enabled")), "token_present": bool(block.get("token")),
                           "token_hint": mask_token(block.get("token", "")),
                           "allowed_users": [str(i) for i in block.get("allowed_users") or []]}
+    view["discord"]["listen"] = listen_block(listen_settings((cfg.get("discord") or {}).get("listen")))
     view["last_chat"] = (cfg.get("state") or {}).get("last_chat")
     return view
 
@@ -177,16 +194,233 @@ def incoming_text(text: str) -> str:
     return text[:MAX_INCOMING]
 
 
-def turn_context(platform: str) -> str:
+def sender_tag(platform: str, sender: dict) -> str:
+    """The name on a message that is not from him. It is part of the text, so her history and memory keep it
+    and a quoted fact still shows who said it."""
+    return f"[{TITLES.get(platform, platform)}: {sender['name']} (@{sender['handle']})]"
+
+
+def discord_mentions(text: str, people: list) -> str:
+    """@handle or @name in her words as a real Discord mention, for the people she may call on."""
+    names = {}
+    for person in people or []:
+        names[person["handle"].lower()] = person["id"]
+        names[person["name"].lower()] = person["id"]
+    if not names:
+        return text
+    pattern = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
+    return re.sub(rf"(?<![\w<@])@({pattern})(?![\w-])", lambda m: f"<@{names[m.group(1).lower()]}>", text, flags=re.I)
+
+
+def turn_context(platform: str, sender: dict = None, people: list = None, owner: dict = None,
+                 heard: tuple = (), addressed: str = "") -> str:
     """The per-turn context the brain weaves into her prompts: she is texting on her phone, he is not next
     to her (they live together; a text means he is out, or in another room). Chinese, like every other cue
     she reads; the brain also swaps her scene to the text-channel one when the message carries `channel`.
     Where she is, by name: her bot lives on HIS server (or in his DMs), never "here" (a user who read "send it
-    to me through here" tried the MekaHime Discord instead of his own bot); and only words reach her there."""
+    to me through here" tried the MekaHime Discord instead of his own bot); and only words reach her there.
+    sender: who wrote this one, when the platform says (owner=True is him). people: who she can call on.
+    owner: in a server channel, him; she is told once which handle is his, and a speaker who is not him
+    is said outright not to be him. heard: the recent server-channel lines (Said) that were not said to her.
+    addressed: "mention" or "reply" when a server message pinged her or answered her. Her @ is cut from the
+    text before she reads it, so without this line she cannot tell a ping from talk between other people."""
     where = {"discord": "你在他自己服务器上的 Discord 频道（或私信）里，提到这里就说“我在你服务器上的 Discord 频道”，别只说“这里”",
              "telegram": "在 Telegram 上和他的对话里"}.get(platform, f"在 {TITLES.get(platform, platform)} 上")
-    return (f"[渠道] 这条是在 {TITLES.get(platform, platform)} 上收到的文字消息（{where}）：你是在手机上看到的，"
+    text = (f"[渠道] 这条是在 {TITLES.get(platform, platform)} 上收到的文字消息（{where}）：你是在手机上看到的，"
             f"他现在不在你身边。这里只收得到文字，图片和语音到不了你这儿。用文字回——只写要说的话，不要动作描写、不要声效。")
+    if owner and sender and str(sender.get("id")) != str(owner.get("id")):
+        # Naming the speaker was not enough: she called a guest by his name, then pinged his handle while
+        # answering the guest (22 of 108 replayed replies; 12 of 108 with the handle sentence).
+        text += (f"\n[发言人] 这条不是他发的，是 {sender['name']}（@{sender['handle']}）发的：这个人不是他，是频道里的另一个人。"
+                 "消息开头的方括号写的就是发言人。回应这个人本人，称呼时用这个人自己的名字，绝不要用他的名字来叫这个人；"
+                 f"要点名这个人就写 @{sender['handle']}；回应这个人的时候，不要 @ 他的账号，也不要对着他说话；"
+                 "也别把两个人说的事混在一起。")
+    elif owner and sender:
+        text += (f"\n[发言人] 这条是 {sender['name']}（@{sender['handle']}）发的，消息开头的方括号写的就是发言人。"
+                 "回应这个人本人，别把不同的人说的事混在一起。")
+    elif sender and sender.get("owner"):
+        text += "\n[发言人] 这条是他本人发的。"
+    elif sender:
+        text += (f"\n[发言人] 这条不是他发的，是 {sender['name']}（@{sender['handle']}）发的，消息开头的方括号写的就是发言人。"
+                 "回应这个人本人；别把这个人当成他，也别把两个人的事混在一起。")
+    if addressed == "mention":
+        text += "\n[对你说的] 这条消息里对方 @ 了你（那个 @ 已经从文字里拿掉了），是点名对你说的。"
+    elif addressed == "reply":
+        text += "\n[对你说的] 这条是对方直接回复你上一条消息的，是对你说的。"
+    if owner:
+        text += f"\n[在场的人] @{owner['handle']}（{owner['name']}）就是他本人，和你住在一起的那个人；频道里别的人都不是他。"
+    if people:
+        who = "、".join(f"@{p['handle']}（{p['name']}）" for p in people)
+        text += f"\n[点名] 这个频道里想把话说给某个人时，写 @账号，对方才会收到提醒：{who}。需要的时候才用，不用每句都叫。"
+    if heard:
+        lines = "\n".join(f"{sender_tag(platform, s.author)} {s.text[:HEARD_LINE_CHARS]}" for s in heard)
+        text += ("\n[频道里刚才的话] 这些是这个频道里刚才不是对你说的消息，你只是在旁边看到了（从早到晚）：\n"
+                 f"{lines}\n只拿它们当背景，弄明白上面这条在接什么话；回应的是这条消息本身，不用逐条回应它们。")
+    return text
+
+
+# ───────────────────────────── listening in a server channel ─────────────────────────────
+HEARD_LINE_CHARS = 300
+
+
+class Heard(enum.Enum):
+    """What one allow-listed author's server-channel message is to her. Only OVERHEARD goes unanswered."""
+    ADDRESSED = "addressed"        # an @mention of her or a Discord reply to one of her messages (a DM too)
+    CONTINUING = "continuing"      # her name, or the person she is talking with going on inside the window
+    CHIMING_IN = "chiming_in"      # overheard, but the chime-in judge let her join
+    OVERHEARD = "overheard"
+
+    @property
+    def answered(self) -> bool:
+        return self is not Heard.OVERHEARD
+
+
+@dataclass(frozen=True)
+class ChimeSettings:
+    enabled: bool = False
+    judge: str = "never"           # a name in CHIME_JUDGES
+    cooldown_s: float = 900.0
+    per_hour: int = 2
+
+
+@dataclass(frozen=True)
+class ListenSettings:
+    enabled: bool = False
+    continue_window_s: float = 180.0
+    context_messages: int = 8
+    nicknames: tuple = ()
+    chime: ChimeSettings = field(default_factory=ChimeSettings)
+
+
+def _bounded(value, default, low, high, kind=float):
+    try:
+        number = kind(value)
+    except (TypeError, ValueError):
+        return default
+    if number != number:
+        return default
+    return min(max(number, low), high)
+
+
+def listen_settings(raw) -> ListenSettings:
+    """discord.listen from the config file or the Setup page: junk falls back to the default, numbers are
+    clamped, nicknames are a list or a "a, b" string."""
+    raw = raw if isinstance(raw, dict) else {}
+    chime = raw.get("chime") if isinstance(raw.get("chime"), dict) else {}
+    base, base_chime = ListenSettings(), ChimeSettings()
+    names = raw.get("nicknames")
+    names = names if isinstance(names, (list, tuple)) else re.split(r"[,，;；\n]+", str(names or ""))
+    nicknames = tuple(dict.fromkeys(n for n in (" ".join(str(x).split()) for x in names) if n))[:20]
+    return ListenSettings(
+        enabled=bool(raw.get("enabled")),
+        continue_window_s=_bounded(raw.get("continue_window_s"), base.continue_window_s, 0, 3600),
+        context_messages=_bounded(raw.get("context_messages"), base.context_messages, 0, 50, int),
+        nicknames=nicknames,
+        chime=ChimeSettings(enabled=bool(chime.get("enabled")),
+                            judge=str(chime.get("judge") or base_chime.judge).strip(),
+                            cooldown_s=_bounded(chime.get("cooldown_s"), base_chime.cooldown_s, 0, 86400),
+                            per_hour=_bounded(chime.get("per_hour"), base_chime.per_hour, 0, 60, int)))
+
+
+def listen_block(settings: ListenSettings) -> dict:
+    block = dataclasses.asdict(settings)
+    block["nicknames"] = list(settings.nicknames)
+    return block
+
+
+@dataclass(frozen=True)
+class Said:
+    """One server-channel message from an allow-listed author, as the classifier needs it."""
+    author: dict                   # {id, handle, name}
+    text: str
+    at: float
+    mentions_her: bool = False
+    replies_to_her: bool = False
+    to_others: bool = False        # it @mentions, or replies to, someone other than her
+
+
+@dataclass(frozen=True)
+class Thread:
+    """Who she is talking with in a channel, and when she last spoke with them."""
+    author: int
+    at: float
+
+
+def names_her(text: str, names) -> bool:
+    """One of her names in the text, case ignored; a Latin name must stand as a word ("Ami" is not "Amiga")."""
+    return any(name and re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text, re.I)
+               for name in names)
+
+
+class Room:
+    """One server channel as she hears it: who she is talking with, and the last few lines not said to her.
+    The lines live only here, in the messengers process; they reach the brain only as the context of a
+    turn she answers."""
+
+    def __init__(self, settings: ListenSettings):
+        self.settings = settings
+        self.thread = None
+        self.lines = deque(maxlen=settings.context_messages)
+
+    def classify(self, said: Said, names) -> Heard:
+        if said.mentions_her or said.replies_to_her:
+            return Heard.ADDRESSED
+        if names_her(said.text, names):
+            return Heard.CONTINUING
+        thread = self.thread
+        if (thread and not said.to_others and thread.author == said.author["id"]
+                and said.at - thread.at <= self.settings.continue_window_s):
+            return Heard.CONTINUING
+        return Heard.OVERHEARD
+
+    def record(self, said: Said, heard: Heard) -> None:
+        if heard.answered:
+            self.thread = Thread(said.author["id"], said.at)
+            return
+        if said.to_others:
+            self.thread = None
+        self.lines.append(said)
+
+    def spoke(self, author_id: int, at: float) -> None:
+        """She sent a message in this channel answering author_id."""
+        self.thread = Thread(author_id, at)
+
+    def transcript(self) -> tuple:
+        return tuple(self.lines)
+
+
+class ChimeGate:
+    """How often she may join a conversation nobody asked her into: a cooldown and a cap per rolling hour."""
+
+    def __init__(self, settings: ChimeSettings):
+        self.settings = settings
+        self.times = deque()
+
+    def open(self, now: float) -> bool:
+        while self.times and now - self.times[0] >= 3600:
+            self.times.popleft()
+        if not self.settings.enabled or len(self.times) >= self.settings.per_hour:
+            return False
+        return not self.times or now - self.times[-1] >= self.settings.cooldown_s
+
+    def record(self, now: float) -> None:
+        self.times.append(now)
+
+
+@dataclass(frozen=True)
+class ChimeAsk:
+    """What a chime-in judge sees: her names, the lines before, and the overheard message she might answer.
+    A judge is `async (ChimeAsk) -> bool`, so a small model on a local OpenAI-compatible server can be one."""
+    names: tuple
+    lines: tuple
+    said: Said
+
+
+async def never_chime(ask: ChimeAsk) -> bool:
+    return False
+
+
+CHIME_JUDGES = {"never": never_chime}
 
 
 # ───────────────────────────── brain events ─────────────────────────────

@@ -16,7 +16,7 @@ bots are online, or that none is set up yet.
    that server: her bot lives on yours.
 3. Paste the token on the Setup page, add **your user id** to the allow-list (Discord: *Settings →
    Advanced → Developer Mode*, then right-click your name → *Copy User ID*), tick *Enabled*, save.
-4. DM the bot. In a server she answers only when @mentioned.
+4. DM the bot. In a server she answers only when @mentioned, unless you let her listen (below).
 
 **Telegram**
 1. Message [@BotFather](https://t.me/BotFather) → `/newbot` → copy the token.
@@ -24,7 +24,7 @@ bots are online, or that none is set up yet.
    allow-list and save again.
 
 Nothing privileged is requested from Discord: DMs and @mentions carry their text without the
-"message content" intent.
+"message content" intent. Listening in a server channel is the one exception.
 
 ## Who may text her
 
@@ -32,6 +32,60 @@ Only the user ids on a platform's allow-list. Anyone else is told their id (once
 them, and nothing of theirs reaches her. The lists and tokens live in `config/messengers.json`
 (git-ignored; `config/messengers.example.json` shows the shape). A file edited by hand is picked up within
 a few seconds.
+
+In a server channel every speaker's message starts with the same tag, `[Discord: Name (@handle)]`, his
+included, and her context says once which handle is his. In a DM his messages carry no tag and the context
+says the message is his; anyone else's DM is tagged.
+
+## Listening in a server channel (optional)
+
+Off by default: she answers @mentions only, as above. With `discord.listen.enabled` she takes part the way a
+person in the room would. Each server message from an allow-listed person is one of:
+
+| What she hears | When | Answered |
+|---|---|---|
+| **addressed** | an @mention of her, or a Discord reply to one of her messages (a DM is always this) | yes |
+| **continuing** | one of her names appears (her username, her server nickname, `nicknames`), or the person she last answered goes on within `continue_window_s` of her last message to them and the message @mentions or replies to nobody else | yes |
+| **chiming in** | overheard, but the chime-in judge says yes and the cooldown and the hourly cap allow it | yes |
+| **overheard** | everything else | no |
+
+The rules are checked in that order. A message that @mentions or replies to someone else ends her
+conversation in that channel: the next message from the person she was talking with is overheard until
+they address her again.
+
+Overheard messages are kept only in the messengers process, the last `context_messages` per channel, and
+nothing is sent to the brain for them. When she answers, those lines go with that one turn as its context
+(the same `context` field as the channel cue, tagged per speaker, oldest first), so she knows what was said
+around the message. The brain keeps the context on that turn and never takes memories from it. A person
+not on the allow-list is not read at all in a channel: no hint, no context, no effect on who she is
+talking with. If they @mention her they are told their id, as before.
+
+```json
+"discord": {
+  "enabled": true, "token": "…", "allowed_users": [123], "owner": "123",
+  "listen": {
+    "enabled": true,
+    "continue_window_s": 180,
+    "context_messages": 8,
+    "nicknames": ["Ami"],
+    "chime": { "enabled": false, "judge": "never", "cooldown_s": 900, "per_hour": 2 }
+  }
+}
+```
+
+Listening needs Discord's privileged **Message Content Intent**. To turn it on, open the
+[Developer Portal](https://discord.com/developers/applications), pick your application, go to *Bot →
+Privileged Gateway Intents*, switch on *Message Content Intent*, and click *Save Changes*. Then restart
+the messengers service. If the intent is not granted, Discord refuses the connection. The service logs
+`the Message Content Intent is not granted to this bot` and connects again without it. She then answers
+@mentions and DMs only, and `/api/status` shows `live.discord.listen` as `mention-only: …`. A change to
+`listen` restarts the Discord bot.
+
+Chime-in, joining a conversation nobody asked her into, stays off unless `chime.enabled` is set. Even then
+she only joins when `chime.judge` says yes. A judge is `async (ChimeAsk) -> bool` in `core.CHIME_JUDGES`.
+`ChimeAsk` carries her names, the recent overheard lines, and the message. It is shaped so a small model on
+a local OpenAI-compatible server can be the judge later. The only judge today is `never`. The judge is not
+asked during the cooldown or once `per_hour` chimes have happened in the last hour.
 
 ## How a message becomes a turn
 

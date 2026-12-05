@@ -372,6 +372,10 @@ DEEP_INSTRUCTION_NORMAL_BLURT = "接着你刚刚已经脱口而出的话，继�
 DEEP_INSTRUCTION_INTERRUPT = "回应对方突然的打断（如果你想说），可以顺着对方的打断说，也可以继续补完你本来想说但没说完的话；说出口的话打上引号、前面带上[register_emotion]语气标签，以及你的想法和动作。"
 DEEP_INSTRUCTION_INTERRUPT_BLURT = "接着你刚刚已经脱口而出的话，继续回应对方突然的打断（如果你想继续说），可以顺着对方的打断说，也可以补完你本来想说但没说完的话；说出口的话打上引号、前面带上[register_emotion]语气标签，以及你的想法和动作。"
 
+# Text channels only, and on {deep_instruction} rather than messengers.turn_context, which never reaches a
+# self-initiated turn: the parser posts whatever she quotes, so muttering in quotation marks read as speech to the room.
+CHAT_SPEECH_RULE = "你打上引号的话会一字不差地发到聊天里，其他人都看得到；你的自言自语都写进我心想，不要打引号。"
+
 # ─── 四种情况的 user_content（作为 user role 消息送给 LLM）──
 # 语种不在这里说：prompt 末尾的 {language_line} 是唯一的语言指令（B6）。
 USER_CONTENT_NORMAL = "回复你想说的话（如果你想说）并给说话的内容打上引号，以及你的想法和动作。"
@@ -1499,7 +1503,7 @@ def build_messages(user_message: str, blurted_reply: str = None, reply_lang: str
         "pending_mind": _pending_mind_block(),
         "blurt_block": blurt_block,
         "say_marker": DEEP_TEMPLATE_SAY_MARKER_BLURT if has_blurt else DEEP_TEMPLATE_SAY_MARKER,
-        "deep_instruction": instruction,
+        "deep_instruction": (CHAT_SPEECH_RULE if _CURRENT_CHANNEL else "") + instruction,
         "language_line": language_line,
     }
     history = build_deep_history()
