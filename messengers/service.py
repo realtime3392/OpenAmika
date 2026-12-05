@@ -51,7 +51,7 @@ from core import (CONFIG_PATH, LIMITS, TERMINAL_EVENTS, TITLES, TOOLS_PATH, Chim
                   ListenSettings, PersonTurns, Place, PostAsk, PostDecider, Room, Said, Trip, apply_update,
                   check_pieces, clipped, discord_mentions, incoming_text, light, listen_settings, load_config,
                   never_said, place_for, public_text, public_view, replies_from, save_config, sender_tag,
-                  split_message, tools_enabled, turn_context)
+                  split_message, tools_enabled, turn_context, names_her)
 from advisors import (CHIME_ADVISORS, POST_ADVISORS, POST_LINE_CHARS, NoAdvice, never_a_problem,  # noqa: E402
                       never_chime, no_post_advisor)
 
@@ -126,11 +126,12 @@ class DiscordChat(Chat):
 
     def __init__(self, channel, label, sender=None, people=None, owner=None, heard=(), spoke=None, addressed="",
                  reply_to=None, public=False, yields=False, max_wait_s=None, dropped=None, outbound=None, dm=False,
-                 owner_set=True):
+                 owner_set=True, names=()):
         super().__init__(channel.id, label)
         self.channel, self.dm, self.owner_set = channel, dm, owner_set
         self.sender, self.people = sender, people or []
         self.owner, self.heard, self.spoke, self.addressed = owner, heard, spoke, addressed
+        self.names = names                 # a public place with name wake: the names that are hers there
         self.reply_to = reply_to           # a reference to the message this turn answers, in a place with reply_to
         self.public, self.yields, self.max_wait_s, self.outbound = public, yields, max_wait_s, outbound
         self.dropped = dropped             # called when the turn never reaches her, to give its per_person slot back
@@ -140,7 +141,7 @@ class DiscordChat(Chat):
 
     def context(self):
         return turn_context(self.platform, self.sender, self.people, owner=self.owner, heard=self.heard,
-                            addressed=self.addressed, public=self.public)
+                            addressed=self.addressed, public=self.public, names=self.names)
 
     def origin(self):
         """A public place is its own audience: what is said there may be repeated there, and nothing said
@@ -916,7 +917,7 @@ class DiscordBot(Bot):
         if place.deaf or message.author.id in place.muted or self.quiet(message.channel.id, message.author.id):
             return
         # A webhook posts for a bridge or another program. Its author does not always carry the bot flag.
-        if (message.author.bot or message.webhook_id is not None) and place.public:
+        if (message.author.bot or message.webhook_id is not None) and place.public and not self._bot_speaks(message, place):
             self._background(message, place)        # where every human is heard, bots do not address bots
             return
         if message.webhook_id is not None:
@@ -924,12 +925,13 @@ class DiscordBot(Bot):
         if message.author.bot:
             # Other companions are bot accounts. The allow list decides who she hears, bot or person;
             # a bot that is not on it is ignored without the "ask the owner" hint a person gets.
-            if message.author.id not in self.allowed:
-                return
-            if self.bot_streak.get(message.channel.id, 0) >= self.bot_turns:
+            if message.author.id not in self.allowed and not place.public:
+                return                  # in a public place it came through _bot_speaks: no list there
+            bot_turns = place.bot_turns or self.bot_turns
+            if self.bot_streak.get(message.channel.id, 0) >= bot_turns:
                 if not self.bot_streak_logged.get(message.channel.id):
                     self.bot_streak_logged[message.channel.id] = True
-                    log.info(f"discord: {self.bot_turns} answers to bots in a row with no person speaking; "
+                    log.info(f"discord: {bot_turns} answers to bots in a row with no person speaking; "
                              "quiet toward bots here until a person speaks")
                 return
         else:
@@ -1078,6 +1080,28 @@ class DiscordBot(Bot):
         return Said(sender, text, self.clock(), mentions_her=mentioned,
                     replies_to_her=getattr(replied_author, "id", None) == me.id, to_others=bool(others), others=others)
 
+    def _bot_speaks(self, message, place):
+        """A bot account that may start a turn in a public place: the place says `answer_bots`, and the bot
+        @mentions her, replies to her, or names her as a person may there (_wake_names). Companions rarely
+        @mention each other: they write a name. No allow list, as for a person there: a companion in the room is one
+        more stranger, and being on the list would also let it DM her. A webhook never does, since anyone with
+        the hook can post under any name. Everything else of the place still holds for its turn: the per-person
+        cap, the post check, no ping, and at most `bot_turns` answers to bots in a row there."""
+        if not place.answer_bots or message.webhook_id is not None:
+            return False
+        me = self.client.user
+        replied = getattr(getattr(message, "reference", None), "resolved", None)
+        return (me in message.mentions or getattr(getattr(replied, "author", None), "id", None) == me.id
+                or names_her(message.content or "", self._wake_names(message, place)))
+
+    def _wake_names(self, message, place):
+        """The names that make a message hers to answer in this place: all of them where the place has
+        `name_wake`. Without it none for a person, and for a bot in a public place her account's username
+        only, a word nobody writes by accident."""
+        if place.name_wake:
+            return self._names(message)
+        return (self.client.user.name,) if place.public and message.author.bot else ()
+
     def _background(self, message, place):
         """A bot account's or a webhook's message in a place that hears every human: never a turn and never a
         question for the chime-in advisor, only a line of the room, so she knows what a companion said when a person next
@@ -1110,7 +1134,7 @@ class DiscordBot(Bot):
             room = self.rooms.setdefault(message.channel.id, Room(place.listen))
             names, decider = self._names(message), self._decider(message.channel.id, place)
             lines = room.transcript()
-            heard = room.classify(said, names if place.name_wake else ())
+            heard = room.classify(said, self._wake_names(message, place))
         turns = None                       # the count of this account's turns here, where a cap holds for it
         if place.per_person is not None and str(sender["id"]) != owner_id:
             turns = self.person_turns.setdefault(message.channel.id, PersonTurns(place.per_person))
@@ -1165,7 +1189,9 @@ class DiscordBot(Bot):
         log.info(f"discord {where}{place.note}: {heard.value} · @{sender['handle']}")
         chat = DiscordChat(message.channel, label, sender, people,
                            owner=owner, heard=lines, spoke=spoke,
-                           addressed="mention" if mentioned else "reply" if said.replies_to_her else "",
+                           addressed=("mention" if mentioned else "reply" if said.replies_to_her
+                                      else "name" if names_her(text, self._wake_names(message, place)) else ""),
+                           names=self._names(message) if place.public and place.name_wake else (),
                            # In a public place Discord must refuse the reply when the message is gone. Elsewhere
                            # it may post the answer without the reference.
                            reply_to=(message.to_reference(fail_if_not_exists=place.public) if place.reply_to

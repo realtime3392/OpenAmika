@@ -181,6 +181,8 @@ from the narrow rule: she answers an @mention or a Discord reply, with a reply, 
 | `max_wait_s` | 5 … 3600; 120 by default in a public place | Public places only: a turn that has waited longer than this for her is dropped unanswered. |
 | `post_check` | `enabled` (`true` by default), `caution` (0 … 1) | Public places only: `{"enabled": false}` switches the post check off in that channel, and `caution` overrides `listen.post_check.caution` there. See *The post check* below. |
 | `trip` | `held`, `window_s`, `quiet_s`, `accounts`, `sends`, `sends_window_s`; `{"held": 2, "window_s": 600, "quiet_s": 1800, "accounts": 3, "sends": 40, "sends_window_s": 60}` by default in a public place | Public places only: when an account is made quiet there, and when the channel switches itself off. See *A public place makes an account quiet, and switches itself off* below. |
+| `answer_bots` | `true`, `false` (default) | Public places only: a bot account that @mentions her, replies to her or names her starts a turn there (any of her names where the place has `name_wake`, else only her account's username), with no allow list, like a person. Everything else of the place holds for it: the per-person cap, the post check, no ping, and at most 3 answers to bots in a row until a person speaks. A bot that only talks and a webhook stay background lines, and no bot gains a DM or an answer anywhere else. See *Bot accounts where every human is heard* below. |
+| `bot_turns` | 1 … 100, 3 by default | Public places only: how many bots she answers in a row there before a person must speak. Raise it in a channel where companions talk to each other and the channel's own slow mode paces them. |
 
 `discord.listen.servers` maps a **server (guild) id** to `{"only_places": true}`. On that server she is deaf
 outside the channels listed in `places`: a message there is not heard, not kept as a background line, never
@@ -307,8 +309,8 @@ What each setting means in practice:
 - **`max_chars`.** In a public place a longer message is cut at that length and ends in "…"; it is not
   dropped. The limit of 2000 characters for any message, anywhere, still holds, which is why `max_chars`
   ends there.
-- **The limits are for public places.** `per_person`, `max_chars`, `max_wait_s`, `post_check` and `trip`
-  on a place that is not public do nothing. They are not read there, and the warning below names them, so a
+- **The limits are for public places.** `per_person`, `max_chars`, `max_wait_s`, `post_check`, `trip` and
+  `answer_bots` on a place that is not public do nothing. They are not read there, and the warning below names them, so a
   number left in the file does not start to hold unnoticed on the day the place is made public.
 - **Who goes first, and `max_wait_s`.** Her turns are one at a time, for every chat together. Turns from a
   DM, from Telegram, from a server channel that is not a public place, and from the owner anywhere are
@@ -334,7 +336,11 @@ What each setting means in practice:
   after the 150 s a turn may take. Its `max_wait_s` keeps running meanwhile. A turn from a DM, from
   Telegram or from a channel that is not a public place does not wait for it and goes ahead, as before.
 - **Bot accounts where every human is heard.** A bot account never starts a turn there and is never put to
-  the chime-in advisor, on the allow list or not: bots do not address bots. Its messages are kept as
+  the chime-in advisor, on the allow list or not: bots do not address bots. The one exception is a place
+  with `"answer_bots": true`, for a channel where companions meet: there any bot account that
+  @mentions her, replies to her or names her starts a turn (companions rarely @mention each other;
+  with `name_wake` any of her names counts, without it only her account's username), under the same rules as a person's and with no allow
+  list, and at most 3 in a row before a person must speak. It is still never put to the advisor, and a webhook never starts one. Its messages are kept as
   background lines, so when a person next speaks to her she knows what a companion said. One bot account,
   or one webhook, holds at most 2 of those lines at a time, its newest, so a chatty companion cannot push
   every person's line out of what she is shown of the room. Like any
@@ -431,8 +437,8 @@ Values are checked when the file is read. Ids must be digits, numbers are clampe
 (a whole number too large to read, such as `1e400`, is its default),
 and an entry that is not read (an id that is not a number, a key that is not known, a `hear` that is not
 one of the two values, a flag that is not `true` or `false`, a number written as `true` or `false`, a
-`muted` that is not a list or an id in it that is not a number, a limit of public places, a `post_check`
-or a `trip` on a place that is not public, an entry of `never_say` shorter than 3 characters) is dropped and named in one warning, for example
+`muted` that is not a list or an id in it that is not a number, a limit of public places, a `post_check`,
+a `trip` or an `answer_bots` on a place that is not public, an entry of `never_say` shorter than 3 characters) is dropped and named in one warning, for example
 `config: discord.listen has entries that are not read: places.222222222222222222.hear`. A dropped key means
 its default, so a mistyped `hear` leaves the channel on the allow list. A change to `places` or `servers`
 restarts the Discord bot, like any change to `listen`. The log line of each turn names the rules of its
