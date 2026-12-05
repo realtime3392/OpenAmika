@@ -22,6 +22,7 @@ try:
 except ImportError:
     from methods import MemoryMethod, _HISTORICAL, _kind, _stamp, _text, tokenize
 from po_contract import speaker_name, when_phrase
+import f_origin
 
 # Assistant label of embedded documents (set by f_bridge.install from "persona_name").
 PERSONA_NAME = "Amika"
@@ -218,15 +219,35 @@ class CandidateF(MemoryMethod):
                 return "missing structured fact " + key
         return None
 
+    def _event_of(self, fact):
+        """The event a fact was read from (one event per extraction chunk): who said it and its audience."""
+        return next((self.event_by_id[i] for i in fact.get("source_ids") or () if i in self.event_by_id), None)
+
+    def _speaker_key(self, fact):
+        """Whose words a fact rests on: "" for him, else the speaker's account. A guest's "my name is Joe" is
+        about the guest, never about him, and a guest's correction corrects only that guest's facts."""
+        event = self._event_of(fact)
+        who = f_origin.speaker(event)
+        if who is None or who.get("owner") and f_origin.audience(event) == f_origin.OWNER:
+            return ""
+        # an unreadable origin has no account: its facts correct nothing but themselves
+        return "acct:" + str(who.get("id")) if who.get("id") else "event:" + str((event or {}).get("id"))
+
+    def _visible(self, item, audience):
+        if audience == f_origin.OWNER:
+            return True
+        event = self.event_by_id.get(item["id"]) or self._event_of(item)
+        return f_origin.visible(event, audience)
+
     def _order(self, fact):
         return (max((_stamp(self.event_by_id[i].get("time")) for i in fact["source_ids"]), default=0),
                 max((self._positions[i] for i in fact["source_ids"]), default=-1),
                 _stamp(fact.get("date")))
 
-    @staticmethod
-    def _relation(fact):
-        # Never equate aliases, first names, shared friends, or matching values.
-        return (_text(fact.get("subject")).casefold(), _kind(fact.get("predicate")))
+    def _relation(self, fact):
+        # Never equate aliases, first names, shared friends, or matching values; and a subject is only the
+        # same subject in the words of the same speaker.
+        return (_text(fact.get("subject")).casefold(), _kind(fact.get("predicate")), self._speaker_key(fact))
 
     def _link(self, older, newer):
         if older["id"] == newer["id"] or self._relation(older) != self._relation(newer):
@@ -247,13 +268,14 @@ class CandidateF(MemoryMethod):
                 old = self._fact_by_id.get(fact_id)
                 if old:
                     self._link(old, fact)
-            subject, predicate = self._relation(fact)
+            relation = self._relation(fact)
+            subject = relation[0]
             # "replaces_prior" is extraction evidence of correction, not an
             # excuse to collapse every property to its newest observed value.
             # Named third parties require explicit fact-ID links: a repeated
             # display name is insufficient proof that two people are identical.
             if fact.get("replaces_prior") is True and subject in self._SELF_SUBJECTS:
-                for old in prior[(subject, predicate)]:
+                for old in prior[relation]:
                     if self._order(old) < self._order(fact):
                         self._link(old, fact)
             elif fact.get("replaces_prior") is True and not self._older[fact["id"]]:
@@ -262,11 +284,11 @@ class CandidateF(MemoryMethod):
                 # name may identify somebody else. Retain competing evidence
                 # and surface uncertainty instead of silently treating both as
                 # settled current facts or guessing identity.
-                for old in prior[(subject, predicate)]:
+                for old in prior[relation]:
                     if self._order(old) < self._order(fact):
                         self._ambiguous_replacements[fact["id"]].add(old["id"])
                         self._ambiguous_replacements[old["id"]].add(fact["id"])
-            prior[(subject, predicate)].append(fact)
+            prior[relation].append(fact)
 
     def _component(self, fact_id):
         seen, pending = set(), [fact_id]
@@ -337,7 +359,7 @@ class CandidateF(MemoryMethod):
         sep = "、" if zh else ", "
         heard = [self._quoted(q.get("quote")) for q in quotes if q.get("speaker") == "user"]
         mine = [self._quoted(q.get("quote")) for q in quotes if q.get("speaker") == "assistant"]
-        name = speaker_name("user", user_name, lang)
+        name = f_origin.speaker_name(self._event_of(fact), speaker_name("user", user_name, lang))
         gist = _text(fact.get("text")) or " | ".join(_text(fact.get(k)) for k in ("subject", "predicate", "value"))
         if heard:
             head = (f"{when}，{name}说过：" if zh else f"{when}, {name} said: ") + sep.join(heard)
@@ -352,12 +374,15 @@ class CandidateF(MemoryMethod):
             lines = [(f"{when}，记下的要点：" if zh else f"{when}, noted: ") + gist]
         else:
             lines = [head, f"　（要点：{gist}）" if zh else f"  (gist: {gist})"]
+        if heard and not f_origin.by_owner(self._event_of(fact)):
+            # 他 is him in every prompt: a guest's claim is the guest's, about whomever it names
+            lines[-1] += f"（这是{name}说的，只代表{name}自己这么说）" if zh else f" ({name}'s own words, not a fact about him)"
         lines[-1] += self._state_note(fact, lang)
         return lines
 
-    def _fact_packet(self, seed, historical, now=None, user_name="User", lang="zh"):
+    def _fact_packet(self, seed, historical, now=None, user_name="User", lang="zh", audience=f_origin.OWNER):
         ids = self._evidence_ids(seed["id"])
-        facts = [self._fact_by_id[i] for i in ids]
+        facts = [self._fact_by_id[i] for i in ids if self._visible(self._fact_by_id[i], audience)]
         # Chronological, so a corrected claim is always followed by its correction.
         facts.sort(key=lambda item: (self._order(item), item["id"]))
         sources = list(dict.fromkeys(i for fact in facts for i in fact["source_ids"]))
@@ -385,12 +410,12 @@ class CandidateF(MemoryMethod):
         end = min(len(text), start + limit)
         return (marker if start else "") + text[start:end] + (marker if end < len(text) else "")
 
-    def _event_packet(self, event_item, query, now=None, user_name="User", lang="zh"):
+    def _event_packet(self, event_item, query, now=None, user_name="User", lang="zh", audience=f_origin.OWNER):
         event = self.event_by_id[event_item["id"]]
         zh = lang == "zh"
         marker = "[节选]" if zh else "[excerpt]"
         when = self._when(event.get("time"), now, lang)
-        name = speaker_name("user", user_name, lang)
+        name = f_origin.speaker_name(event, speaker_name("user", user_name, lang))
         # The internal interrupt marker never belongs in speech shown to the model.
         heard = _text(event.get("user")).lstrip("&")
         said = _text(event.get("assistant"))
@@ -399,7 +424,10 @@ class CandidateF(MemoryMethod):
             lines.append((f"{when}，{name}说：" if zh else f"{when}, {name} said: ")
                          + self._quoted(self._excerpt(heard, query, marker=marker)))
             if said:
-                lines.append(("我回他：" if zh else "I replied: ")
+                # 他 is him in every one of her prompts: anyone else gets no pronoun.
+                his = f_origin.speaker(event) is None or (f_origin.by_owner(event)
+                                                          and f_origin.audience(event) == f_origin.OWNER)
+                lines.append((("我回他：" if his else "我回：") if zh else "I replied: ")
                              + self._quoted(self._excerpt(said, query, marker=marker)))
         elif said:
             lines.append((f"{when}，我说：" if zh else f"{when}, I said: ")
@@ -410,7 +438,8 @@ class CandidateF(MemoryMethod):
         for fact in self.fact_items:
             if event["id"] in fact["source_ids"] and (self._newer[fact["id"]]
                                                       or self._ambiguous_replacements[fact["id"]]):
-                correction_ids.update(self._evidence_ids(fact["id"]))
+                correction_ids.update(i for i in self._evidence_ids(fact["id"])
+                                      if self._visible(self._fact_by_id[i], audience))
         sources = [event["id"]]
         for ident in sorted(correction_ids, key=lambda i: (self._order(self._fact_by_id[i]), i)):
             fact = self._fact_by_id[ident]
@@ -467,7 +496,7 @@ class CandidateF(MemoryMethod):
                 "budget_chars": budget, "returned_chars": len(text)}
 
     def retrieve(self, query, budget_chars=8000, now=None, user_name="User", lang="zh", exclude_ids=None,
-                 fact_packets=6, event_candidates=8):
+                 fact_packets=6, event_candidates=8, audience=f_origin.OWNER):
         """Hybrid retrieval (unchanged selection) rendered as natural language.
 
         now: the caller's clock (naive or aware local datetime) for the perceived-time
@@ -477,7 +506,9 @@ class CandidateF(MemoryMethod):
         The result keeps the A-E schema (text, source_ids, diagnostics) and adds
         `packets` so the caller can render the same retrieval at a second budget.
         fact_packets / event_candidates: how many fact groups and original-event
-        candidates are considered (TELEMETRY_SPEC §4; the live config sets 4 / 5)."""
+        candidates are considered (TELEMETRY_SPEC §4; the live config sets 4 / 5).
+        audience: the audience of the turn that asks (f_origin). His company recalls everything; any other
+        audience recalls only what was said in that audience, and each speaker by their own name."""
         if not isinstance(query, str):
             raise TypeError("query must be text")
         budget = max(0, int(budget_chars))
@@ -487,18 +518,22 @@ class CandidateF(MemoryMethod):
         excluded_ids = set(exclude_ids or ())
         self._query_vector = self._get_query_vector(query)
         historical = bool(_HISTORICAL.search(query))
+        fact_items, event_items = self.fact_items, self.event_items
+        if audience != f_origin.OWNER:
+            fact_items = [item for item in fact_items if self._visible(item, audience)]
+            event_items = [item for item in event_items if self._visible(item, audience)]
         fact_packets, seen = [], set()
-        for fact, _ in self._rank(self.fact_items, query, hybrid=True) if fact_limit else ():
+        for fact, _ in self._rank(fact_items, query, hybrid=True) if fact_limit else ():
             if fact["id"] in seen:
                 continue
-            packet = self._fact_packet(fact, historical, now, user_name, lang)
+            packet = self._fact_packet(fact, historical, now, user_name, lang, audience)
             seen.update(packet["member_ids"])
             fact_packets.append(packet)
             if len(fact_packets) >= fact_limit:
                 break
-        ranked_events = [item for item, _ in self._rank(self.event_items, query, hybrid=True)[:event_limit]]
+        ranked_events = [item for item, _ in self._rank(event_items, query, hybrid=True)[:event_limit]]
         excluded = [item["id"] for item in ranked_events if item["id"] in excluded_ids]
-        event_packets = [self._event_packet(item, query, now, user_name, lang)
+        event_packets = [self._event_packet(item, query, now, user_name, lang, audience)
                          for item in ranked_events if item["id"] not in excluded_ids]
         packets = {"events": event_packets, "facts": fact_packets}
         # Reserve half the prompt capacity for original speech before any
@@ -586,6 +621,16 @@ class CandidateF(MemoryMethod):
         self.__dict__.clear()
         self.__dict__.update(replacement.__dict__)
         return {"events_added": event_count, "facts_added": fact_count, "episodes_added": 0}
+
+    def without(self, event_ids):
+        """A new model with these events gone, and with them every fact read from them and every vector of
+        either. The vector sidecar is rebuilt on the next persist, so no forgotten row stays on disk."""
+        gone = set(event_ids)
+        facts = [f for f in self.records["facts"] if not gone.intersection(f.get("source_ids") or ())]
+        kept = {f["id"] for f in facts} | {e["id"] for e in self.events if e["id"] not in gone}
+        documents = {i: v for i, v in self._vector_payload(self.vectors)["documents"].items() if i in kept}
+        return type(self)([e for e in self.events if e["id"] not in gone], {"facts": facts, "episodes": []},
+                          {"documents": documents, "queries": {}})
 
     @staticmethod
     def _vector_payload(vectors):

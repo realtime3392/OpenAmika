@@ -23,6 +23,7 @@ import time as _time
 import re
 
 import po_contract
+import f_origin
 
 # Her clock. build_f.json "timezone" (an IANA name such as America/Los_Angeles) is set from the Setup page
 # and hot-applied through this module's globals (f_persona); absent or invalid → Asia/Tokyo, the stack's
@@ -412,6 +413,11 @@ _INTERRUPT_THEY_RE = re.compile(r'^(When I was saying ".*", )they( cut in: ".*")
 def _history_user_name() -> str:
     """历史里对方的名字（与记忆渲染同一条规则：po_contract.speaker_name）。"""
     return po_contract.speaker_name("user", USER_NAME or "User")
+
+
+def _turn_speaker_name(t: dict) -> str:
+    """这一轮是谁说的（f_origin）：他本人在自己人中间叫 user_name，别处的人（包括公开频道里的他）用房间里看到的名字。"""
+    return f_origin.speaker_name(t, _history_user_name())
 
 
 def _render_user_line(user_field: str, user_name: str = None) -> str:
@@ -805,8 +811,9 @@ def get_consolidated_checkpoints() -> set:
             if m.get("level") == "10min" and m.get("date") == sd}
 
 
-def create_turn(turn_id: str, user_message: str) -> dict:
-    """建立新一轮对话，先只含用户消息。"""
+def create_turn(turn_id: str, user_message: str, origin: dict | None = None) -> dict:
+    """建立新一轮对话，先只含用户消息。origin（f_origin）在轮次进历史之前就写上：
+    别的线程一看到这一轮，就知道是谁说的、能给谁看。"""
     global _CURRENT_TURN_NUM
     now = datetime.now(LOCAL_TZ)
     with _cp_lock:
@@ -820,6 +827,8 @@ def create_turn(turn_id: str, user_message: str) -> dict:
         "turn_num": tn,
         "user": user_message,
     }
+    if origin:
+        turn["origin"] = origin
     with _hist_lock:
         CONVERSATION_HISTORY.append(turn)
     _save_history()
@@ -1022,7 +1031,7 @@ def build_surface_history() -> str:
             # 注入指导轮：无前缀裸括号，正常留在历史（表层也看得到，维持连贯）。
             lines.append(t["inject_cue"])
         elif not t.get("open_cue"):
-            lines.append(_render_user_line(t['user']))
+            lines.append(_render_user_line(t['user'], _turn_speaker_name(t)))
         # 表层只看「说出口的台词」：不贴深层原文，也不带「心想」「think_hint」等深层内部规划。
         # 喂内部规划会把又快又弱的表层锚死在旧话题上、跟不上对话已经转向的方向。
         speech = _history_speech(t)
@@ -1038,12 +1047,15 @@ def build_surface_history() -> str:
 HISTORY_THOUGHT_TURNS = 3
 
 
-def _pinned_plan(visible_hints: list) -> str:
+def _pinned_plan(visible_hints: list, shown_ids: set | None = None) -> str:
     """C20：思考层的「计划」一直有效，直到被新的计划替换。计划平时挂在它那一轮的
     think_hint 上随历史出现；那一轮不再显示想法（R19）或滑出窗口后，由这里在历史开头补一行。
     visible_hints：这次历史里会显示出来的 think_hint 文本。"""
     with _think_lock:
         entries = list(THINKING_LOG)
+    if shown_ids is not None:
+        # 不在他自己人中间的一轮（f_origin）：只认挂在这次看得到的轮次上的计划。
+        entries = [e for e in entries if e.get("after_turn_id") in shown_ids]
     for e in reversed(entries):
         plan = _clean_hint_piece(e.get("计划", ""))
         if plan:
@@ -1068,7 +1080,8 @@ def build_deep_history() -> str:
     thought_ids = {t.get("turn_id") for t in earlier[-keep:]} if keep else set()
     lines = []
     # C20：计划一直有效到被替换。挂着计划的那一轮已经不显示想法时，在历史开头补一行。
-    plan = _pinned_plan([t.get("think_hint") or "" for t in earlier if t.get("turn_id") in thought_ids])
+    shown_ids = None if f_origin.audience(turns[-1]) == f_origin.OWNER else {t.get("turn_id") for t in turns}
+    plan = _pinned_plan([t.get("think_hint") or "" for t in earlier if t.get("turn_id") in thought_ids], shown_ids)
     if plan:
         lines.append(f"我之前仔细想好、现在还打算照着做的：{plan}")
     opening, separators, closing = _history_time_notes(turns)
@@ -1096,7 +1109,7 @@ def build_deep_history() -> str:
                 lines.append(open_cue)
                 continue
         else:
-            lines.append(_render_user_line(t['user']))
+            lines.append(_render_user_line(t['user'], _turn_speaker_name(t)))
 
         if not deep_raw and t.get("turn_id") == current_id:
             continue
@@ -1270,20 +1283,45 @@ def _city_text() -> str:
     return (CITY or "").strip() or "这座城市"
 
 
+# 不在他自己人中间的一轮（f_origin：公开频道、和别人的私信）里，她的设定照旧，只是不写他的名字和城市。
+ROOM_USER_NAME, ROOM_CITY = "他", "这座城市"
+_room_scenes = None     # (他自己人那份 _scenes_cache 的 id, 换成 ROOM_* 的那份)
+
+
+def _current_audience() -> str:
+    """正在拼 prompt 的这一轮能给谁看（f_origin）。f_bridge 换成按本线程正在处理的那一轮算。"""
+    return f_origin.OWNER
+
+
+def _persona_names() -> tuple:
+    """(他的称呼, 城市)：他自己人中间用配置的；别处用 ROOM_USER_NAME / ROOM_CITY。"""
+    if _current_audience() == f_origin.OWNER:
+        return USER_NAME or "User", _city_text()
+    return ROOM_USER_NAME, ROOM_CITY
+
+
 def _json_literal(text: str) -> str:
     """把要塞进 JSON 原文里的值转义（名字/城市里万一带引号或反斜杠，scenes.json 也照样能解析）。"""
     return json.dumps(text, ensure_ascii=False)[1:-1]
 
 
 def _load_scenes() -> dict:
-    global _scenes_cache
+    global _scenes_cache, _room_scenes
     if _scenes_cache is None:
         # persona 文本里的 {user_name} / {city} 在载入时换成配置的称呼和城市（build_f.json user_name / city）
         raw = (po_contract.read_text_bom(SCENES_FILE)
                .replace("{user_name}", _json_literal(USER_NAME or "User"))
                .replace("{city}", _json_literal(_city_text())))
         _scenes_cache = json.loads(raw)
-    return _scenes_cache
+    if _current_audience() == f_origin.OWNER:
+        return _scenes_cache
+    # 他自己人那份一重载（f_persona 改了称呼、城市或设定），这份也跟着重来
+    if _room_scenes is None or _room_scenes[0] != id(_scenes_cache):
+        raw = (po_contract.read_text_bom(SCENES_FILE)
+               .replace("{user_name}", _json_literal(ROOM_USER_NAME))
+               .replace("{city}", _json_literal(ROOM_CITY)))
+        _room_scenes = (id(_scenes_cache), json.loads(raw))
+    return _room_scenes[1]
 
 
 def _pick_daily(options, logical_day, key: str) -> str:
@@ -1342,8 +1380,7 @@ def _static_context(overrides: dict = None) -> dict:
     values["danmaku_picks"] = ""
     values["video_view"] = _vlm_block()
     # 模板正文里的 {user_name} / {city}（同 scenes：他的称呼、你们住的城市），属于缓存前缀
-    values["user_name"] = USER_NAME or "User"
-    values["city"] = _city_text()
+    values["user_name"], values["city"] = _persona_names()
     if overrides:
         values.update(overrides)
     return values
@@ -1447,7 +1484,14 @@ def _pending_mind_block() -> str:
     静态的「我心想」规则留在缓存前缀里、每轮不变，这里只补这一轮的情况。"""
     with _think_state_lock:
         pending = _pending_think
-    return _pending_mind_instruction(pending) if pending else ""
+    if not pending:
+        return ""
+    # 登记时带着喊【想想】的那一轮（trigger_thinking_async）；只给看得到那一轮的 prompt（f_origin）
+    text, source = pending if isinstance(pending, tuple) else (pending, None)
+    viewer = _current_audience()
+    if viewer != f_origin.OWNER and (viewer == f_origin.UNKNOWN or _turn_audience(source) != viewer):
+        return ""
+    return _pending_mind_instruction(text)
 
 
 def _make_parts(static_prefix: str, dynamic_filled: str, user_content: str) -> dict:
@@ -1628,7 +1672,7 @@ def _render_thinking_turn(t: dict, show_thought: bool = True) -> str:
     TELEMETRY_SPEC §3：对方用名字，一轮一句「她说："…"」（脱口而出 + 深层台词合一），
     「她心里」只给最近 HISTORY_THOUGHT_TURNS 轮（show_thought）。"""
     lines = []
-    name = _history_user_name()
+    name = _turn_speaker_name(t)
     if t.get("inject_cue"):
         # 注入指导轮：外部给她注入的情景/指导（无前缀裸括号），照原样让思考层也看到。
         lines.append(t["inject_cue"])
@@ -1684,7 +1728,11 @@ def build_thinking_history() -> str:
     # 思考层记录按轮次 id 挂到它那一轮下面；turn_num 每次会话从头计数，只按序号挂会把
     # 别的会话里同序号轮次的旧记录混进这次的时间线（2026-09-28 发现）。没有 id 的旧记录才按序号。
     by_turn: dict = {}
+    # 不在他自己人中间的一轮（f_origin）只看挂在看得到的轮次 id 上的记录；只有序号的旧记录挂不准，不给。
+    own_company = not turns or f_origin.audience(turns[-1]) == f_origin.OWNER
     for e in entries:
+        if not e.get("after_turn_id") and not own_company:
+            continue
         key = ("id", e["after_turn_id"]) if e.get("after_turn_id") else ("num", e.get("after_turn_num"))
         by_turn.setdefault(key, []).append(e)
     if not turns and not entries:
@@ -1843,7 +1891,8 @@ def run_thinking_once(deep_request: str = "", on_guidance=None,
     必须显式指定，否则会错挂到跑完时恰好最新的那轮。不给（空闲节奏）则挂到当前最后一轮。
     """
     # 思考层也要知道她手边的工具、哪个联系不上、眼下有没有事在办（第三人称版），不然"开口"会替她编结果。
-    parts = _with_capabilities(build_thinking_messages(deep_request), voice="third")
+    audience = _turn_audience(target_turn_id or next(reversed(CONVERSATION_HISTORY), {}).get("turn_id"))
+    parts = _with_capabilities(build_thinking_messages(deep_request), voice="third", audience=audience)
     parts["conv_id"] = "hane-thinking"   # xAI 缓存：思考层 pin 到同一 server（非 xai provider 忽略）
     model_config = AVAILABLE_MODELS[DEFAULT_THINKING_MODEL]
 
@@ -1927,7 +1976,8 @@ def run_thinking_once(deep_request: str = "", on_guidance=None,
 
     # 第三种指导（开口）：让她现在就主动说话——立刻起一个开口轮发声（快通道）。
     open_content = _clean_hint_piece(parsed["开口"])
-    if open_content:
+    # 她自己开口的那一轮是他自己人中间的一轮：只有对他自己人中间那一轮的思考才能让她开口（f_origin）
+    if open_content and audience == f_origin.OWNER:
         delivered = _maybe_fire_open(open_content)
         with _think_lock:
             entry["open_delivered"] = bool(delivered)
@@ -2003,7 +2053,7 @@ def trigger_thinking_async(deep_request: str = "", target_turn_id: str = None,
         if set_pending:
             req_clean = po_contract.strip_controls(deep_request or '').strip()
             if req_clean:
-                _pending_think = req_clean
+                _pending_think = (req_clean, target_turn_id)
                 owns_pending = True
 
     def _run():
@@ -2486,7 +2536,7 @@ def _build_history_from_turns(turns: list) -> str:
             if not deep_raw and not sr:
                 continue
         else:
-            lines.append(_render_user_line(t['user']))
+            lines.append(_render_user_line(t['user'], _turn_speaker_name(t)))
 
         if deep_raw:
             speech, thought = _parsed_deep(deep_raw)
@@ -3036,13 +3086,22 @@ def _with_round_context(parts: dict, context: str) -> dict:
     return parts
 
 
-def _with_capabilities(parts: dict, voice: str = "self") -> dict:
+def _turn_audience(turn_id: str | None) -> str:
+    """这一轮能给谁看（f_origin.audience_of）：没给轮次是他自己人中间；给了却已经不在历史里（被清掉、被忘掉）
+    就是 UNKNOWN，什么都看不到。"""
+    with _hist_lock:
+        return f_origin.audience_of(turn_id, _find_turn)
+
+
+def _with_capabilities(parts: dict, voice: str = "self", audience: str = f_origin.OWNER) -> dict:
     """[你手边的工具]（f_tools.capability_block）：启用的工具/代办 agent 清单，插在对话历史之前，
     让她每一轮都知道自己能做什么、规矩是什么。工具层关着或没启用任何服务器时原样返回。
     voice="third" 给思考层（它是旁观她的那一层）：[她手边的工具]，同样写明哪个帮手联系不上、
-    眼下有没有事在办——否则它会替她编出"查到了"的开口内容。"""
+    眼下有没有事在办——否则它会替她编出"查到了"的开口内容。
+    audience 不是他自己人（f_origin：公开频道、和别人的私信）时不加：这块写着他的名字、家里的设备、
+    办完的事，只是他的。"""
     builder = globals().get("F_TOOLS_CAPABILITIES")
-    if builder is None:
+    if builder is None or audience != f_origin.OWNER:
         return parts
     try:
         block = builder(voice) if voice != "self" else builder()
@@ -3072,7 +3131,8 @@ def _last_user_turn(exclude_turn_id: str = None, within_s: float = 600):
     now = datetime.now(LOCAL_TZ).replace(tzinfo=None)
     with _hist_lock:
         for t in reversed(CONVERSATION_HISTORY):
-            if t.get("turn_id") == exclude_turn_id:
+            # 只有他自己人中间说的话能交办事情（f_origin）：公开频道里陌生人的话不算。
+            if t.get("turn_id") == exclude_turn_id or f_origin.audience(t) != f_origin.OWNER:
                 continue
             text = (t.get("f_user_text") or t.get("user") or "").strip()
             if not text:
@@ -3095,7 +3155,7 @@ def _tools_after_turn(turn_id: str, user_text: str, surface_reply: str, deep_par
     每条请求最多交办一次，且不从开口轮取任何批准/回答。注入轮（工具转述、提示）不跑——她不能自作主张。
     任何异常都不许影响本轮。"""
     hook = globals().get("F_TOOLS_AFTER_TURN")
-    if hook is None:
+    if hook is None or _turn_audience(turn_id) != f_origin.OWNER:
         return
     source_turn_id = None
     if proactive_cue:
@@ -3205,7 +3265,7 @@ def _ws_run_generation(sid: str, turn_id: str, text: str,
         round_context = entry.get("context", "")
         # xAI 缓存按 server 分片，conv_id 让同一会话落到同一 server
         deep_parts = _with_round_context(deep_parts, round_context)
-        deep_parts = _with_capabilities(deep_parts)
+        deep_parts = _with_capabilities(deep_parts, audience=_turn_audience(turn_id))
         deep_parts["conv_id"] = sid
         for chunk in _pick_stream(deep_parts, deep_model_config):
             if cancel.is_set():
@@ -3292,7 +3352,7 @@ def _ws_run_generation(sid: str, turn_id: str, text: str,
         # ── 表层 ──
         parts = build_surface_messages(text, lang_text=lang_text)
         parts = _with_round_context(parts, entry.get("context", ""))
-        parts = _with_capabilities(parts)
+        parts = _with_capabilities(parts, audience=_turn_audience(turn_id))
         parts["conv_id"] = sid   # xAI 缓存：surface 也 pin 到同一 server 命中前缀缓存（非 xai provider 忽略）
         # 表层和深层一样走 _pick_stream：f_roles 把 OpenRouter / Ollama / Alibaba 的角色模型交给各自的 transport。
         # A surface on Ollama must not call _stream_openai directly: f_bridge's metered stream takes only anthropic /
@@ -3440,7 +3500,8 @@ def _await_commit(entry: dict, cancel, poll: float = 0.05) -> bool:
 
 def _start_message_gen(sid: str, text: str, my_partial: str,
                        model_key: str, deep_model_key: str,
-                       turn_id: str | None = None, context: str = "", speculative: bool = False):
+                       turn_id: str | None = None, context: str = "", speculative: bool = False,
+                       origin: dict | None = None):
     """处理 my_partial（如有）→ 清未保护 turn → 新建 User turn → 开生成。
 
     turn_id 若由客户端提供则复用作为内部 id；未提供时后端生成一个 UUID。
@@ -3458,7 +3519,7 @@ def _start_message_gen(sid: str, text: str, my_partial: str,
     # 混合就沿用上一轮；明确要求换语种（switch）只管这一轮。
     reply_lang, reply_lang_reason = po_contract.reply_lang(text, _prev_reply_lang())
     turn_id = turn_id or str(uuid.uuid4())
-    turn = create_turn(turn_id, user_field)
+    turn = create_turn(turn_id, user_field, origin)
     with _hist_lock:
         turn["f_user_text"] = text
         turn["reply_lang"] = reply_lang
@@ -3652,6 +3713,7 @@ def ws_message(data):
         DEFAULT_SURFACE_MODEL, DEFAULT_DEEP_MODEL,
         turn_id=turn_id, context=str(data.get("context") or ""),
         speculative=bool(data.get("speculative")),
+        origin=f_origin.parse(data.get("origin")),
     )
 
 

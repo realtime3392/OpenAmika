@@ -118,7 +118,7 @@ class FakeBrain:
     def __init__(self):
         self.connected, self.sent, self.protected, self.spoken = True, [], 0, []
 
-    async def send(self, text, turn_id, context, channel=""):
+    async def send(self, text, turn_id, context, channel="", origin=None):
         self.sent.append((text, turn_id, context))
         self.channels = getattr(self, "channels", []) + [channel]
 

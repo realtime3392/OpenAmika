@@ -455,17 +455,14 @@ something. The rules above and the checks below narrow what they can do. They do
 themselves, and one of the gaps is outside this service. All of this should be true before the first
 stranger can speak to her:
 
-1. **Her tools and agent helpers are off in the brain of that install.** With tools on, her brain adds
-   its tools block to every turn. That block names the owner and lists what her helpers can do, it can
-   hand the result of a finished background job to whoever is speaking, and a helper can be set going
-   by what the speaker says when she agrees. Her brain cannot tell a stranger's turn in a public place
-   from the owner's DM: both arrive as a Discord text turn. The messengers service cannot switch the
-   block off for one turn, and this is not fixed here. So `config/tools.json` has `"enabled": false`
-   (or the Tools page has everything off) on an install that is in a public place. The bot logs one
-   warning at start when a place has `hear: "humans"` and that file switches a tool server or an agent
-   helper on: `discord: a place hears every human, and config/tools.json has her tools on (hermes) …`.
-   The file is read at that moment only, so tools switched on later are not warned of until the bot
-   starts again.
+1. **The brain and the messengers are from the same version.** Each turn carries an origin: who wrote
+   it, by account id, and its audience (`brain/f_origin.py`, `brain/PROTOCOL.md`). A turn in a public
+   place sees only what was said in that place: not the owner's DMs, the stage or another room, and none
+   of the reflections on them. Her tools block (it names the owner, his devices and his finished jobs)
+   is left out of it, and the clerk never sets a helper going from it, the owner's own turns there
+   included. A brain from before origins treats every turn as the owner's. The bot logs at start when a
+   place has `hear: "humans"` and `config/tools.json` has her tools on:
+   `discord: a place hears every human, and config/tools.json has her tools on (hermes) …`.
 2. **`discord.owner` is set** to his Discord user id. Without it nobody is the owner there, and the bot
    warns at start (see *Places* above).
 3. **`never_say` is filled in** with his name, his handles, his city, street and employer (see the next
@@ -857,7 +854,7 @@ ordinary busy minute does not switch the place off. If she answers faster than t
 ```
 Discord DM / Telegram message (allowed user)
   → outbox: one turn at a time, in order (a public place waits for every other chat)
-  → brain  emit("message", {text, turn_id, context})      the same contract as the speech gateway
+  → brain  emit("message", {text, turn_id, context, origin})   the same contract as the speech gateway
   ← surface_done.reply   → her quick line, sent as a message
   ← deep_done.speech     → her real reply (deduplicated against the quick line by the brain)
   ← end
@@ -882,6 +879,33 @@ Discord DM / Telegram message (allowed user)
   that chat (see *Places*).
 - The web stage and the bots share one brain and one history. Her replies go to the channel the message
   came from; the stage does not speak a Telegram reply.
+- Each turn also carries an **origin**: who wrote it, by account id and display name, whether it is him,
+  and its audience (`brain/f_origin.py`). His DMs, the stage and the allow-list channels are his company,
+  which sees every turn. A public place is its own audience, and so is a DM with someone who is not him:
+  such a turn sees only what was said in that audience, in her history and in her memory, and gets none of
+  her tools.
+
+## She remembers people, and forgets one on request
+
+What a person says in a public place is kept under their Discord account id, never under a display name:
+a renamed account keeps its history, and somebody else who picks the same display name gets none of it.
+When they talk to her again in that place she can use what they told her. A claim about someone else is
+kept as that speaker's words ("Lurker said Kiri is moving"), never as a fact about the person named.
+Nothing anyone says outside his company becomes a fact about him, and a guest's correction corrects only
+that guest's own words.
+
+To forget one person, for someone who asks or someone who abused it, the brain takes one request (local
+only; her brain's address is `HANE_URL`, `http://127.0.0.1:5202` by default):
+
+```
+curl -X POST http://127.0.0.1:5202/api/build_f/forget -H "X-Build-F-Action: forget-person" \
+     -H "Content-Type: application/json" -d "{\"account\": \"123456789012345678\", \"confirmation\": \"FORGET\"}"
+```
+
+It removes that account's turns from her history (her replies in them too), the reflection notes hung on
+them, its memory events, the facts read from them and their vectors, and the job receipts and quarantine
+records that hold the same words, and it empties the query-embedding cache. It is not undone, and it keeps
+no backup. While she is answering it answers 409; try again a moment later.
 
 ## Endpoints (127.0.0.1:5215, local only; another port: `messengers_port` in settings.json)
 

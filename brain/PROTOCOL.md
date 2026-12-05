@@ -28,6 +28,7 @@
 | `turn_id` |  | 前端给这轮对话分配的 ID（建议 UUID）；服务端收到后会在本轮所有返回事件里**原样带回来**，前端可据此把 chunk / done / end 绑到正确的消息上。不提供则后端生成 |
 | `my_partial` |  | 打断场景专用：AI 被打断**那一刻嘴上正在说的最后几个字**（定位打断点即可，不是整段已播放文本）。没打断就传空或省略 |
 | `channel` |  | messengers 传 `"discord"` / `"telegram"`（她在手机上看文字，用 `text_scene`）；舞台不传 |
+| `origin` |  | 谁说的、能给谁看（`brain/f_origin.py`）：`{platform, audience, speaker: {id, name, owner}}`。`audience` 为 `"owner"`（他本人和他的自己人）、`"public:<平台>:<频道>"`（公开频道）或 `"dm:<平台>:<账号>"`（和别人的私信）。不传 = 他本人。不是 `"owner"` 的一轮只看得到同一个 audience 里说过的话 |
 | `voice` |  | 舞台关掉了她的声音时，发声端传 `false`：这轮回复是给人读的，深层不加「四句左右」的语音长度提示（`webui.VOICE_REPLY_NOTE`）。不传 = 会说出口 |
 
 模型搭配由后端固定（表层 `groq-qwen3-32b`，深层 `claude-4.6-sonnet`），前端不传、不选。

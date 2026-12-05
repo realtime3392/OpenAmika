@@ -92,10 +92,19 @@ class Chat:
 
     def ref(self):
         """What is saved as her last chat (enough to find it again after a restart)."""
-        return {"platform": self.platform, "chat_id": self.key, "label": self.label}
+        return {"platform": self.platform, "chat_id": self.key, "label": self.label, "his": self.his()}
 
     def context(self):
         return turn_context(self.platform, self.sender, self.people)
+
+    def origin(self):
+        """Who wrote the message this chat answers and who may later be told what was said (brain/f_origin.py).
+        None is him, in his own company: the stage, the local API, Telegram (its allow list is his)."""
+        return None
+
+    def his(self):
+        """This chat is his company: the only kind a line she starts herself may be sent to."""
+        return (self.origin() or {}).get("audience", "owner") == "owner"
 
     async def send(self, text):
         raise NotImplementedError
@@ -116,9 +125,10 @@ class DiscordChat(Chat):
     platform = "discord"
 
     def __init__(self, channel, label, sender=None, people=None, owner=None, heard=(), spoke=None, addressed="",
-                 reply_to=None, public=False, yields=False, max_wait_s=None, dropped=None, outbound=None):
+                 reply_to=None, public=False, yields=False, max_wait_s=None, dropped=None, outbound=None, dm=False,
+                 owner_set=True):
         super().__init__(channel.id, label)
-        self.channel = channel
+        self.channel, self.dm, self.owner_set = channel, dm, owner_set
         self.sender, self.people = sender, people or []
         self.owner, self.heard, self.spoke, self.addressed = owner, heard, spoke, addressed
         self.reply_to = reply_to           # a reference to the message this turn answers, in a place with reply_to
@@ -131,6 +141,26 @@ class DiscordChat(Chat):
     def context(self):
         return turn_context(self.platform, self.sender, self.people, owner=self.owner, heard=self.heard,
                             addressed=self.addressed, public=self.public)
+
+    def origin(self):
+        """A public place is its own audience: what is said there may be repeated there, and nothing said
+        anywhere else reaches it. A DM with someone who is not him is that person's own. A server channel
+        on the allow list is his company, as his DMs are."""
+        sender = self.sender or {}
+        if not sender.get("id") or (self.dm and not self.owner_set):
+            # with no discord.owner a DM is what it was before origins: his, and the speaker him
+            return None
+        owner = bool(sender.get("owner")) or (self.owner is not None
+                                               and str(sender["id"]) == str(self.owner.get("id")))
+        if self.public:
+            audience = f"public:discord:{self.key}"
+        elif self.dm and not owner:
+            audience = f"dm:discord:{sender['id']}"
+        else:
+            audience = "owner"
+        return {"platform": "discord", "audience": audience,
+                "speaker": {"id": str(sender["id"]), "name": sender.get("name") or sender.get("handle") or "",
+                            "owner": owner}}
 
     @property
     def off(self):
@@ -287,9 +317,12 @@ class BrainLink:
                 log.info(f"brain: not reachable yet ({str(error)[:80]}); retrying")
                 await asyncio.sleep(5)
 
-    async def send(self, text, turn_id, context, channel=""):
+    async def send(self, text, turn_id, context, channel="", origin=None):
         # channel: the platform name — the brain picks her "on the phone" scene for text turns
-        await self.sio.emit("message", {"text": text, "turn_id": turn_id, "context": context, "channel": channel})
+        data = {"text": text, "turn_id": turn_id, "context": context, "channel": channel}
+        if origin:
+            data["origin"] = origin
+        await self.sio.emit("message", data)
 
     async def protect(self):
         try:
@@ -453,7 +486,7 @@ class Outbox:
         log.info(f"{chat.label} → her: {text[:80]!r}")
         try:
             async with chat.typing():
-                await brain.send(text, turn.turn_id, chat.context(), channel=platform)
+                await brain.send(text, turn.turn_id, chat.context(), channel=platform, origin=chat.origin())
                 try:
                     await asyncio.wait_for(turn.done.wait(), TURN_TIMEOUT_S)
                 except asyncio.TimeoutError:
@@ -786,15 +819,10 @@ class DiscordBot(Bot):
         tools = (tools_enabled(TOOLS_PATH)
                  if any(place.get("hear") == "humans" for place in self.listen.places.values()) else [])
         if tools:
-            # Her brain cannot tell a stranger's turn in a public place from his DM, and nothing here can
-            # switch its tools off for one turn.
-            log.warning(f"discord: a place hears every human, and config/tools.json has her tools on "
-                        f"({', '.join(tools[:10])}). Her brain adds its tools block to every turn, a stranger's "
-                        "in a public place too: it names the owner, can report a finished background job to "
-                        "whoever is speaking, and a helper can be set going by what a stranger says. The "
-                        "messengers service cannot prevent that. Switch her tools off for this install "
-                        "(\"enabled\": false in config/tools.json, or the Tools page) before she is in a public "
-                        "place (docs/MESSENGERS.md, Before a public place is switched on).")
+            # The brain reads each turn's origin (Chat.origin): a public place is not his company.
+            log.info(f"discord: a place hears every human, and config/tools.json has her tools on "
+                     f"({', '.join(tools[:10])}). Her brain keeps them out of every turn in a public place, his "
+                     "own there too: no tools block, and nothing said there sets a helper going.")
         build = CHIME_ADVISORS.get(self.listen.chime.advisor)
         self.status = {"enabled": True, "connected": False, "name": "", "error": "", "listen": "off", "tripped": {},
                        "advisors": {}}
@@ -932,15 +960,18 @@ class DiscordBot(Bot):
                 return
         else:
             owner = str(self.service.cfg["discord"].get("owner") or "")
-            sender = next((dict(p) for p in people if p["id"] == message.author.id), None)
-            if sender is not None:
-                sender["owner"] = str(message.author.id) == owner
-                if not sender["owner"]:
-                    text = f"{sender_tag('discord', sender)} {text}"
-            chat = DiscordChat(message.channel, f"Discord DM with @{message.author.name}", sender, [])
+            # An account the allow-list lookup could not resolve is still that account, never him by default.
+            sender = next((dict(p) for p in people if p["id"] == message.author.id), None) or _person(message.author)
+            sender["owner"] = str(message.author.id) == owner
+            if not sender["owner"]:
+                text = f"{sender_tag('discord', sender)} {text}"
+            chat = DiscordChat(message.channel, f"Discord DM with @{message.author.name}", sender, [], dm=True,
+                               # no discord.owner: a bot allowed for one account only is his; with more
+                               # than one, nobody's DM is taken to be his
+                               owner_set=bool(owner) or len(self.allowed) > 1)
         if message.author.bot:
             self.bot_streak[message.channel.id] = self.bot_streak.get(message.channel.id, 0) + 1
-        if not chat.public:             # a line she starts herself must never land in front of strangers
+        if chat.his():                  # a line she starts herself is for him: never strangers, never a guest
             await self.service.remember_chat(chat)
             if epoch != self.epoch:     # its channel belongs to a client that is closed: no answer could be sent
                 log.info(f"{chat.label}: the bot was started again before this message became a turn; not answered")
@@ -1191,6 +1222,18 @@ class DiscordBot(Bot):
             channel = await self.client.fetch_channel(int(ref["chat_id"]))
         guild = getattr(channel, "guild", None)
         place = self._place(channel, guild)
+        owner = str(self.service.cfg["discord"].get("owner") or "")
+        recipient = getattr(channel, "recipient", None)
+        if guild is None and owner and (recipient is None or str(recipient.id) != owner):
+            log.info(f"discord: her last chat ({ref.get('label') or channel.id}) is a DM with someone who is not "
+                     "discord.owner; a line she starts herself is not sent there")
+            return None
+        if not ref.get("his"):
+            # Saved before chats said whose company they are: it could be a guest's DM. His next message
+            # saves his own chat again.
+            log.info(f"discord: her last chat ({ref.get('label') or channel.id}) does not say it is his; a line "
+                     "she starts herself is not sent there until he writes to her again")
+            return None
         if place.public or place.deaf:
             # The channel she last talked in has become a public place, or one she is deaf in, since. A line
             # she starts herself (a reflection, a helper's result meant for him) does not go there.

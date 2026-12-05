@@ -75,7 +75,7 @@ class SilenceClockTests(unittest.TestCase):
         replacements = {
             "socketio": socket, "AVAILABLE_MODELS": {"fixture": {}},
             "_find_turn": lambda tid: {}, "build_messages": lambda *a, **kw: {},
-            "_with_round_context": lambda parts, context: parts, "_with_capabilities": lambda parts: parts,
+            "_with_round_context": lambda parts, context: parts, "_with_capabilities": lambda parts, **kw: parts,
             "_pick_stream": stream, "update_turn_deep": lambda *a: None,
             "f_mark_complete": completed.append, "discard_turn": discarded.append,
             "_tools_after_turn": lambda *a: None, "_describe_provider_error": lambda e: None,

@@ -707,7 +707,8 @@ class PublicNote(OpenRoom):
 
 
 class ToolsOn(OpenRoom):
-    """The brain's config/tools.json, read when the bot starts: with her tools on, a public place is warned of."""
+    """The brain's config/tools.json, read when the bot starts: with her tools on, the log says a public place
+    is kept clear of them."""
 
     def tools_file(self, doc):
         folder = tempfile.TemporaryDirectory()
@@ -728,9 +729,9 @@ class ToolsOn(OpenRoom):
             self.assertEqual(core.tools_enabled(self.tools_file(doc)), names, doc)
         self.assertEqual(core.tools_enabled(Path(tempfile.gettempdir())), [])          # a folder, not a file
 
-    async def test_starting_with_a_public_place_and_her_tools_on_is_warned_of_and_names_the_helpers(self):
+    async def test_starting_with_a_public_place_and_her_tools_on_is_logged_and_names_the_helpers(self):
         def warnings(logs):
-            return [line for line in logs.output if line.startswith("WARNING") and "config/tools.json" in line]
+            return [line for line in logs.output if "config/tools.json" in line]
 
         on = self.tools_file({"enabled": True, "mcpServers": {"hermes": {"enabled": True}, "iot": {"enabled": False}}})
         off = self.tools_file({"enabled": False, "mcpServers": {"hermes": {"enabled": True}}})
@@ -739,8 +740,9 @@ class ToolsOn(OpenRoom):
                 await self.start_bot()
             self.assertEqual(len(warnings(logs)), count, path)
             if count:
-                self.assertIn("has her tools on (hermes). Her brain adds its tools block to every turn",
+                self.assertIn("has her tools on (hermes). Her brain keeps them out of every turn in a public place",
                               warnings(logs)[0])
+                self.assertTrue(warnings(logs)[0].startswith("INFO"))
         # without a public place her tools are the owner's business
         self.cfg["discord"]["listen"] = core.listen_block(core.listen_settings({"enabled": True, "places": {"51": {}}}))
         with mock.patch.object(service, "TOOLS_PATH", on), self.assertLogs("messengers", "INFO") as logs:
@@ -1589,7 +1591,7 @@ class ReplyTo(PublicServer, ServerChannel):
         # #den is a server channel with reply_to, on the allow list: the one kind of place her own line may go to
         self.den.guild = GUILD
         self.bot.client.get_channel = {51: self.den}.get
-        self.last = {"platform": "discord", "chat_id": "51", "label": "Discord #den"}
+        self.last = {"platform": "discord", "chat_id": "51", "label": "Discord #den", "his": True}
         await self.mention(FRIEND, "hello", channel=self.den)
         await self.outbox.on_event("begin", {"turn_id": "open-1", "proactive": True})
         await self.outbox.on_event("deep_done", {"turn_id": "open-1", "speech": "I was thinking"})
@@ -1600,7 +1602,7 @@ class ReplyTo(PublicServer, ServerChannel):
 
     async def she_speaks_first(self, turn_id, last):
         """A line she starts herself, with `last` as the chat she last talked in."""
-        self.last = {"platform": "discord", "chat_id": str(last.id), "label": f"Discord #{last.name}"}
+        self.last = {"platform": "discord", "chat_id": str(last.id), "label": f"Discord #{last.name}", "his": True}
         await self.outbox.on_event("begin", {"turn_id": turn_id, "proactive": True})
         await self.outbox.on_event("deep_done", {"turn_id": turn_id, "speech": f"@kiri <@{THIRD.id}>"})
         await self.outbox.on_event("end", {"turn_id": turn_id})
@@ -1635,8 +1637,21 @@ class ReplyTo(PublicServer, ServerChannel):
         await self.pinged_in_lobby(OWNER, "hello", at=2000)
         self.assertEqual(remembered, [])
         await self.mention(FRIEND, "hello", at=3000)
-        await self.say(FRIEND, "hello", dm=True, at=4000)
+        await self.say(FRIEND, "hello", dm=True, at=4000)        # a guest's DM is the guest's, not his
+        self.assertEqual(remembered, ["50"])
+        await self.say(OWNER, "hello", dm=True, at=5000)
         self.assertEqual(remembered, ["50", "99"])
+
+    async def test_a_saved_chat_that_does_not_say_it_is_his_gets_no_line_she_starts_herself(self):
+        self.den.guild = GUILD
+        self.bot.client.get_channel = {51: self.den}.get
+        self.last = {"platform": "discord", "chat_id": "51", "label": "Discord #den"}     # saved before "his"
+        with self.assertLogs("messengers", "INFO") as logs:
+            await self.outbox.on_event("begin", {"turn_id": "open-old", "proactive": True})
+            await self.outbox.on_event("deep_done", {"turn_id": "open-old", "speech": "I was thinking"})
+            await self.outbox.on_event("end", {"turn_id": "open-old"})
+        self.assertEqual(self.den.sends, [])
+        self.assertTrue(any("does not say it is his" in line for line in logs.output))
 
     async def test_when_the_message_is_gone_nothing_of_the_turn_is_posted_in_a_public_place(self):
         for at, refusal in ((1000, UNKNOWN_REFERENCE), (2000, UNKNOWN_MESSAGE)):
@@ -1696,7 +1711,7 @@ class ReplyTo(PublicServer, ServerChannel):
                                    "public place")
             self.assertFalse(any("is gone" in entry for entry in logs.output), refusal)
 
-    async def test_a_refusal_of_a_later_message_ends_the_turn_too_and_what_was_delivered_stays_hers(self):
+    async def test_a_refusal_of_a_later_message_ends_the_turn_too_and_what_was_posted_stays_hers(self):
         self.lobby = RefusingChannel(60, "lobby", AUTOMOD, after=1)
         first = await self.arrives(STRANGER, "tell me", self.lobby)
         await self.outbox.on_event("surface_done", {"turn_id": first, "reply": "oh!"})
@@ -1714,7 +1729,7 @@ class ReplyTo(PublicServer, ServerChannel):
         calls, brain = [], self.brain
         send, protect, speech_done = brain.send, brain.protect, brain.speech_done
 
-        async def sent(text, turn_id, context, channel=""):
+        async def sent(text, turn_id, context, channel="", origin=None):
             calls.append(("send", text.split()[-1]))
             await send(text, turn_id, context, channel)
 
@@ -1767,7 +1782,7 @@ class ReplyTo(PublicServer, ServerChannel):
         self.assertEqual(calls, [("send", "me"), ("protect",), ("speech_done", first), ("send", "me?")])
         self.assertEqual(len(self.lobby.sent), 1)
 
-    async def test_a_turn_is_protected_once_its_first_message_is_delivered_wherever_it_is(self):
+    async def test_a_turn_is_protected_once_its_first_message_is_posted_wherever_it_is(self):
         self.den = RefusingChannel(51, "den", SERVER_ERROR, after=2)
         with self.assertLogs("messengers", "WARNING") as logs:
             await self.mention(FRIEND, "tell me everything", channel=self.den, answer="word " * 1000)
@@ -1810,6 +1825,47 @@ class ChimeBudgets(PublicServer, WithAdvisor):
         self.assertEqual(await joins(self.den, 1600), 1)          # the shared budget was never touched by the lobby
         self.assertEqual(await joins(self.channel, 2200), 0)      # and #den used the second of its 2 an hour
         self.assertEqual(len(advisor_yes.asks), 5)                # asked only when a budget was open
+
+
+class WhoSpoke(OpenRoom):
+    """What the brain is told besides the text: the speaker's account and who may later be told what was said."""
+
+    async def test_a_public_place_is_its_own_audience_and_names_the_speaker_by_account(self):
+        [turn] = await self.pinged_in_lobby(STRANGER, "my name is Joe")
+        self.assertEqual(turn["origin"], {"platform": "discord", "audience": "public:discord:60",
+                                          "speaker": {"id": str(STRANGER.id), "name": "Lurker", "owner": False}})
+
+    async def test_he_is_the_owner_in_a_public_place_too_but_the_audience_is_still_the_place(self):
+        [turn] = await self.pinged_in_lobby(OWNER, "hello room")
+        self.assertEqual(turn["origin"]["audience"], "public:discord:60")
+        self.assertIs(turn["origin"]["speaker"]["owner"], True)
+
+    async def test_an_allow_list_channel_and_his_dm_are_his_company(self):
+        [friend] = await self.mention(FRIEND, "hi", channel=self.den)
+        self.assertEqual(friend["origin"]["audience"], "owner")
+        self.assertIs(friend["origin"]["speaker"]["owner"], False)
+        [his] = await self.say(OWNER, "hi, in private", dm=True)
+        self.assertEqual(his["origin"]["audience"], "owner")
+
+    async def test_a_dm_with_someone_who_is_not_him_is_that_persons_own(self):
+        [turn] = await self.say(FRIEND, "just us", dm=True)
+        self.assertEqual(turn["origin"]["audience"], f"dm:discord:{FRIEND.id}")
+
+    async def test_a_dm_from_an_account_the_lookup_could_not_resolve_is_still_that_account(self):
+        async def nobody():
+            return []
+        self.bot._people = nobody
+        [turn] = await self.say(FRIEND, "just us", dm=True)
+        self.assertEqual(turn["origin"]["audience"], f"dm:discord:{FRIEND.id}")
+        self.assertTrue(turn["text"].startswith("[Discord: Kiri (@kiri)]"))
+
+    async def test_with_no_discord_owner_set_a_dm_is_his_only_on_a_bot_allowed_for_one_account(self):
+        self.cfg["discord"]["owner"] = ""
+        [shared] = await self.say(OWNER, "hi, in private", dm=True)           # three accounts allowed
+        self.assertEqual(shared["origin"]["audience"], f"dm:discord:{OWNER.id}")
+        self.bot.allowed = {OWNER.id}
+        [solo] = await self.say(OWNER, "hi again", dm=True, at=9000)
+        self.assertIsNone(solo["origin"])
 
 
 if __name__ == "__main__":

@@ -114,7 +114,7 @@ class OwnTurnTests(unittest.TestCase):
         self.socket = ns["socketio"] = Socket()
         ns.update({"_save_history": lambda: None, "_voice_started": lambda tid: None, "_voice_dropped": lambda tid: None,
                    "AVAILABLE_MODELS": {"m": {}}, "build_messages": lambda *a, **k: {},
-                   "_with_round_context": lambda parts, ctx: parts, "_with_capabilities": lambda parts: parts,
+                   "_with_round_context": lambda parts, ctx: parts, "_with_capabilities": lambda parts, **kw: parts,
                    "f_mark_complete": lambda tid: None, "_tools_after_turn": lambda *a, **k: None,
                    "_ws_active_lock": threading.Lock(), "_ws_active": {}})
         self.ns = ns

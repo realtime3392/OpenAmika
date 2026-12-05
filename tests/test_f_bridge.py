@@ -181,6 +181,126 @@ class BridgeTests(unittest.TestCase):
         self.assertNotIn("PRIVATE", json.dumps(stored))
         self.assertEqual(len(self.http.calls), 2)
 
+    def test_an_archived_turn_keeps_who_said_it_and_where(self):
+        self.install()
+        lobby = {"platform": "discord", "audience": "public:discord:60",
+                 "speaker": {"id": "3", "name": "Lurker", "owner": False}}
+        turn = self.turn(origin=lobby)
+        with patch.object(f_bridge.threading, "Thread", InlineThread):
+            self.g["f_archive_turn"](turn["turn_id"])
+        stored = self.g["F_MEMORY"].model.events[0]
+        self.assertEqual(stored["origin"], {"audience": "public:discord:60",
+                                            "speaker": {"id": "3", "name": "Lurker", "owner": False}})
+
+    def test_forgetting_a_person_takes_their_turns_memory_and_receipts_and_leaves_his(self):
+        self.install()
+        lobby = {"platform": "discord", "audience": "public:discord:60",
+                 "speaker": {"id": "3", "name": "Lurker", "owner": False}}
+        his = self.turn(turn_id="his")
+        joe = self.turn(turn_id="joe", origin=lobby, user="[Discord: Lurker (@lurker)] call me Joe",
+                        f_user_text="[Discord: Lurker (@lurker)] call me Joe")
+        with patch.object(f_bridge.threading, "Thread", InlineThread):
+            self.g["f_archive_turn"](his["turn_id"])
+            self.g["f_archive_turn"](joe["turn_id"])
+        memory = self.g["F_MEMORY"]
+        self.assertEqual(memory.status()["events"], 2)
+        receipts = lambda: [p for p in memory.jobs_dir.rglob("*.json") if "call me Joe" in p.read_text(encoding="utf-8")]
+        self.assertTrue(receipts())
+        result = self.g["F_FORGET_PERSON"]("3")
+        self.assertEqual((result["events"], result["turns"]), (1, 1))
+        self.assertEqual([t["turn_id"] for t in self.history], ["his"])
+        self.assertEqual([e["id"] for e in memory.model.events], ["live-his"])
+        self.assertEqual(receipts(), [])
+        state = (memory.folder / "state.json").read_text(encoding="utf-8")
+        self.assertNotIn("call me Joe", state)
+        self.assertNotIn("live-joe", "".join(f["id"] + str(f["source_ids"]) for f in memory.model.records["facts"]))
+        self.assertEqual([e["id"] for e in json.loads(state)["events"]], ["live-his"])
+        route = self.g["app"].view_functions["/api/build_f/forget"]
+        self.assertIsNotNone(route)
+
+    def test_an_archive_already_on_its_way_when_a_person_is_forgotten_is_dropped_and_they_can_come_back(self):
+        self.install()
+        lobby = {"platform": "discord", "audience": "public:discord:60",
+                 "speaker": {"id": "3", "name": "Lurker", "owner": False}}
+        joe = self.turn(turn_id="joe", origin=lobby, user="[Discord: Lurker (@lurker)] call me Joe",
+                        f_user_text="[Discord: Lurker (@lurker)] call me Joe")
+        # archive_turn built this event before the forget and calls archive() after it
+        late = {"id": "live-joe", "time": "2026-01-02T12:00:00", "user": joe["f_user_text"],
+                "assistant": "Hi.", "source_kind": "conversation", "origin": lobby}
+        self.g["F_FORGET_PERSON"]("3")
+        memory = self.g["F_MEMORY"]
+        self.assertTrue(memory.archive(late)["forgotten"])
+        self.assertEqual(memory.status()["events"], 0)
+        again = dict(late, id="live-back", user="[Discord: Lurker (@lurker)] I'm back, I'm Joe")
+        self.assertTrue(memory.archive(again)["queued"])
+
+    def test_forgetting_also_removes_role_receipts_provider_bodies_and_channel_lines_that_quote_them(self):
+        self.install()
+        lobby = {"platform": "discord", "audience": "public:discord:60",
+                 "speaker": {"id": "3", "name": "Lurker", "owner": False}}
+        words = "my secret recipe uses smoked paprika"
+        self.turn(turn_id="joe", origin=lobby, f_user_text=f"[Discord: Lurker (@lurker)] {words}")
+        later = self.turn(turn_id="later", context_inject=f"[频道里刚才的话]\n[Discord: 「Lurker」 (@lurker)] {words}")
+        other = self.turn(turn_id="other",
+                          context_inject=f"[频道里刚才的话]\n[Discord: 「Mo」 (@mo)] {words}")
+        folder = self.g["F_MEMORY"].folder.parent
+        receipts = folder / "openrouter_receipts"
+        receipts.mkdir(parents=True, exist_ok=True)
+        (receipts / "h1.json").write_text(json.dumps({"metadata": {"turn_id": "joe"}, "content": "hi"}), encoding="utf-8")
+        # the same words in someone else's turn are that person's, and stay
+        (receipts / "h2.json").write_text(json.dumps({"metadata": {"turn_id": "other"}, "content": words}),
+                                          encoding="utf-8")
+        self.g["F_FORGET_PERSON"]("3")
+        self.assertEqual(sorted(p.name for p in receipts.iterdir()), ["h2.json"])
+        self.assertNotIn("context_inject", later)
+        self.assertIn("context_inject", other)
+
+    def test_forgetting_drops_a_pending_thought_of_theirs(self):
+        self.install()
+        lobby = {"platform": "discord", "audience": "public:discord:60",
+                 "speaker": {"id": "3", "name": "Lurker", "owner": False}}
+        self.turn(turn_id="joe", origin=lobby)
+        self.g["_think_state_lock"] = threading.Lock()
+        self.g["_pending_think"] = ("what Joe said", "joe")
+        self.g["F_FORGET_PERSON"]("3")
+        self.assertIsNone(self.g["_pending_think"])
+
+    def test_an_idle_reflection_with_nothing_to_look_back_on_does_not_run(self):
+        calls = []
+        self.g["run_thinking_once"] = lambda *a, **k: calls.append(a) or {"ran": True}
+        self.install()
+        self.assertEqual(self.g["run_thinking_once"]("idle"), {})
+        self.assertEqual(calls, [])
+
+    def test_forgetting_clears_what_later_turns_recalled_and_waits_for_her_to_finish(self):
+        self.install()
+        lobby = {"platform": "discord", "audience": "public:discord:60",
+                 "speaker": {"id": "3", "name": "Lurker", "owner": False}}
+        joe = self.turn(turn_id="joe", origin=lobby)
+        with patch.object(f_bridge.threading, "Thread", InlineThread):
+            self.g["f_archive_turn"](joe["turn_id"])
+        later = self.turn(turn_id="later", f_memory_text="Lurker说：call me Joe", f_sources=["live-joe"])
+        self.g["_ws_active"]["busy"] = {"cancel": threading.Event()}
+        with self.assertRaises(f_bridge.MemoryBusyError):
+            self.g["F_FORGET_PERSON"]("3")
+        self.g["_ws_active"].clear()
+        self.assertEqual(self.g["F_FORGET_PERSON"]("3")["recalled_in"], 1)
+        self.assertNotIn("f_memory_text", later)
+
+    def test_the_idle_reflection_hangs_its_result_on_the_turn_it_looked_back_from(self):
+        self.turn(turn_id="his")
+        self.turn(turn_id="lobby", origin={"platform": "discord", "audience": "public:discord:60",
+                                           "speaker": {"id": "3", "name": "Lurker", "owner": False}})
+        seen = []
+
+        def thinking(deep_request="", on_guidance=None, target_turn_id=None):
+            seen.append(target_turn_id)
+            return {}
+        self.g["run_thinking_once"] = thinking
+        self.install()
+        self.g["run_thinking_once"]("idle")
+        self.assertEqual(seen, ["lobby"])
+
     def test_interrupted_operator_and_unplayed_turns_are_not_archived(self):
         self.install()
         for i, extra in enumerate(({"interrupted": True}, {"inject_cue": "operator"},
@@ -341,6 +461,30 @@ class BridgeTests(unittest.TestCase):
         self.assertEqual(result["ids"], [f"turn-{n}" for n in range(16)])
         self.assertEqual(result["ids"][-1], "turn-15")
         self.assertNotIn("turn-16", result["ids"])
+
+    def test_a_public_turn_sees_only_what_was_said_in_that_place(self):
+        self.install(seeded=True)
+        lobby = {"platform": "discord", "audience": "public:discord:60",
+                 "speaker": {"id": "3", "name": "Lurker", "owner": False}}
+        elsewhere = dict(lobby, audience="public:discord:61")
+        self.turn(turn_id="his-dm", f_user_text="My new door code is 4455, remember it for me.")
+        self.turn(turn_id="lobby-1", origin=lobby, f_user_text="[Discord: Lurker (@lurker)] my name is Joe")
+        self.turn(turn_id="other-room", origin=elsewhere, f_user_text="[Discord: Mo (@mo)] secret plans")
+        self.turn(turn_id="his-dm-2", f_user_text="And the alarm code is the same.")
+        now = self.turn(turn_id="lobby-now", origin=lobby, f_user_text="[Discord: Lurker (@lurker)] do you remember me?",
+                        f_generation_complete=False)
+        self.g["build_thinking_messages"] = lambda: {"ids": [t["turn_id"] for t in self.g["_unconsolidated_turns"]()]}
+        self.assertEqual(self.g["run_thinking_once"]("check", target_turn_id="lobby-now")["ids"], ["lobby-1", "lobby-now"])
+        entry = {"cancel": threading.Event()}
+        self.g["_ws_active"][now["turn_id"]] = entry
+        self.g["_ws_run_generation"]("sid", now["turn_id"], now["f_user_text"], "surface", "deep", entry)
+        query = self._query_texts()[-1]
+        self.assertIn("my name is Joe", query)
+        self.assertNotIn("code", query)
+        self.assertNotIn("secret", query)
+        # his own company still sees every turn
+        self.assertEqual(self.g["run_thinking_once"]("check", target_turn_id="his-dm-2")["ids"],
+                         ["his-dm", "lobby-1", "other-room", "his-dm-2"])
 
 
 if __name__ == "__main__":

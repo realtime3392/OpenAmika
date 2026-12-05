@@ -585,14 +585,15 @@ def install_roles(g, root, memory, meter, scope, local, pricing):
         choice = manager.selected("memory_write")
         if "native_key" in choice:
             return manager.native_extract(events, chunk_id)
-        rows = [{"source_id": e["id"], "date": e["time"], "source_kind": e.get("source_kind", "mixed"),
-                 "speakers": {"user": e.get("user", ""), "assistant": e.get("assistant", "")}} for e in events]
+        f_extract = __import__("f_extract")
+        rows = f_extract.extraction_rows(events)
         chunk = {"id": "chunk-"+chunk_id, "events": rows}
-        messages = [{"role": "system", "content": __import__("f_extract").writer_prompt()},
+        messages = [{"role": "system", "content": f_extract.writer_prompt(f_extract.PERSONA_NAME)},
                     {"role": "user", "content": json.dumps(rows, ensure_ascii=False, separators=(",", ":"))}]
         with scope("memory_write", getattr(local, "turn_id", "")):
             result = client(choice["config"]).complete(choice["config"], messages, metadata=metadata("memory_write"))
         facts, rejected = parse_isolated_facts(result["text"], chunk)
+        f_extract.attribute_guest_facts(facts, rows)
         if rejected:
             path = memory.folder / "quarantine" / (hashlib.sha256(chunk_id.encode()).hexdigest()+".json")
             _write(path, {"chunk_id": chunk_id, "source_ids": [e["id"] for e in events], "rejected": rejected})

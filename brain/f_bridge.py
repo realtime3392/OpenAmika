@@ -14,7 +14,8 @@ import threading
 import time
 import uuid
 
-from f_memory import MemoryRuntime
+from f_memory import MemoryBusyError, MemoryRuntime
+import f_origin
 import methods as memory_methods
 from f_usage import UsageMeter
 from f_settle import Settler
@@ -31,9 +32,15 @@ APP_NAME='OpenAmika'
 # nothing about him, later corrections win, and anything not recorded is not
 # remembered. An empty cfg['memory_block_header'] switches it off.
 DEFAULT_MEMORY_HEADER=('【记忆记录】下面是我记得的、和他以前的对话原话，以及从原话里记下的要点，前面写着大概是多久以前。'
+    '写着别人名字的，是那个人在别处跟我说的，只代表那个人自己这么说，不是他的事；'
     '我以前说过的话只代表我当时怎么说，不能证明他的事；说“后来被更正了”的，以更正后的说法为准。'
     '他问我是否还记得某件事、他有没有说过某件事、或者当初为什么那样说时，先查这些记录再回答：'
     '记录里有的就照记录说；记录和对话里都没有的，就老实说不记得，不要猜、不要编。')
+# The same header for a turn outside his company (f_origin): there the records are what people in that room
+# said, each about themselves, and nothing in them is about him.
+ROOM_MEMORY_HEADER=('【记忆记录】下面是我记得的、在这里以前说过的原话，以及从原话里记下的要点，前面写着大概是多久以前、是谁说的。'
+    '一个人说自己的事，只代表这个人自己这么说；说别人的事，只是听来的，不算那个人的事实。我以前说过的话只代表我当时怎么说。'
+    '有人问我记不记得某件事时，先查这些记录再回答：记录里有的就照记录说；记录和对话里都没有的，就老实说不记得，不要猜、不要编。')
 # Recall-style follow-ups that should reach back to the last substantive user turn
 # (word-bounded English; Chinese and Japanese forms; 听说过 "have heard of" excluded).
 def history_window(all_turns,endpoint,keep=15,step=5,max_chars=20000):
@@ -512,14 +519,14 @@ def install(g):
                     with contextlib.suppress(Exception):response.close()
 
     def extract(events,chunk_id):
-        rows=[{'source_id':e['id'],'date':e['time'],'source_kind':e.get('source_kind','mixed'),
-               'speakers':{'user':e.get('user',''),'assistant':e.get('assistant','')}} for e in events]
+        rows=_f_extract.extraction_rows(events)
         chunk={'id':'chunk-'+chunk_id,'events':rows}
         body={'model':'claude-sonnet-5','max_tokens':4096,'thinking':{'type':'disabled'},
               'system':_f_extract.writer_prompt(persona),'messages':[{'role':'user','content':json.dumps(rows,ensure_ascii=False,separators=(',',':'))}]}
         data=json_call('anthropic','claude-sonnet-5',g['ANTHROPIC_BASE'],g['_anthropic_headers'](),body,'memory_write')
         raw=''.join(x.get('text','') for x in data.get('content',[]) if x.get('type')=='text')
         facts,rejected=parse_isolated_facts(raw,chunk)
+        _f_extract.attribute_guest_facts(facts,rows)
         if rejected:
             quarantine=folder/profile/'quarantine';quarantine.mkdir(exist_ok=True)
             name=hashlib.sha256(chunk_id.encode()).hexdigest()
@@ -725,10 +732,16 @@ def install(g):
     # what the block is and to answer recall questions from it, or admit not
     # remembering, rather than guess. Kept in the persona's prompt language.
     memory_header=cfg.get('memory_block_header',DEFAULT_MEMORY_HEADER) or ''
+    def current_audience():
+        with g['_hist_lock']:
+            return f_origin.audience_of(getattr(local,'turn_id','') or '',g['_find_turn'])
+    g['_current_audience']=current_audience
     def framed(text):
         text=(text or '').strip()
         if not text or not memory_header:return text
-        return memory_header+'\n'+text
+        with g['_hist_lock']:
+            viewer=f_origin.audience_of(getattr(local,'turn_id','') or '',g['_find_turn'])
+        return (memory_header if viewer==f_origin.OWNER else ROOM_MEMORY_HEADER)+'\n'+text
     def memory_block():
         # The surface gets its own (smaller) rendering and no heading; deep and
         # reflection get the deep-budget rendering under the heading.
@@ -746,6 +759,9 @@ def install(g):
     def recent_for(current):
         with g['_hist_lock']:
             all_turns=g['CONVERSATION_HISTORY']
+            # A turn outside his company sees only what was said in its own audience (f_origin).
+            viewer=f_origin.audience_of(current,lambda tid:next((t for t in all_turns if t['turn_id']==tid),None))
+            if viewer!=f_origin.OWNER:all_turns=[t for t in all_turns if f_origin.visible(t,viewer)]
             endpoint=next((i+1 for i,t in enumerate(all_turns) if t['turn_id']==current),len(all_turns))
             return history_window(all_turns,endpoint,keep=cfg.get('recent_turns',15),step=cfg.get('history_window_step',5),
                                   max_chars=cfg.get('recent_chars',20000))
@@ -776,7 +792,9 @@ def install(g):
                 turn=g['_find_turn'](turn_id)
                 if turn is None:return
                 original_user=(turn or {}).get('f_user_text',text)
-                prev=[t for t in g['CONVERSATION_HISTORY'] if t['turn_id']!=turn_id and t.get('protected') and t.get('f_user_text')]
+                viewer=f_origin.audience(turn)
+                prev=[t for t in g['CONVERSATION_HISTORY'] if t['turn_id']!=turn_id and t.get('protected') and t.get('f_user_text')
+                      and f_origin.visible(t,viewer)]
                 # A reflection-initiated (open) turn searches with its own cue.
                 query=original_user or entry.get('inject_cue','') or entry.get('open_cue','')
                 # Follow-up references retain preceding user turns, not prior
@@ -803,7 +821,7 @@ def install(g):
             window={'live-'+t['turn_id'] for t in recent_for(turn_id)}
             with scope('query_embedding',turn_id,cancel=entry['cancel']):
                 result=memory.retrieve(query,exclude_ids=window,now=brain_now(),user_name=user_name,
-                                       lang=memory_language) if query else {'text':'','source_ids':[],'diagnostics':{}}
+                                       lang=memory_language,audience=viewer) if query else {'text':'','source_ids':[],'diagnostics':{}}
             if entry['cancel'].is_set():return
             surface=memory.render(result['packets'],surface_budget) if result.get('packets') else {'text':''}
             diagnostics=dict(result.get('diagnostics',{}))
@@ -843,8 +861,11 @@ def install(g):
             if target_turn_id is None:
                 # Idle rhythm: no triggering turn; look back from the latest turn.
                 history=g['CONVERSATION_HISTORY']
-                turn=history[-1] if history else None
-                scope_turn=turn['turn_id'] if turn else ''
+                # Nothing to look back on: no reflection. Run with no turn, it would build his company's prompt
+                # and hang its result on whatever turn arrives meanwhile, a stranger's included.
+                if not history:return {}
+                turn=history[-1]
+                scope_turn=turn['turn_id']
             else:
                 turn=g['_find_turn'](target_turn_id)
                 if not turn:return {}
@@ -858,7 +879,9 @@ def install(g):
         try:
             with scope('reflection',scope_turn,text,cancel),drain_scope(drainer):
                 local.reflection=(cancel,epoch)
-                return thinking(deep_request,on_guidance,target_turn_id)
+                # The idle rhythm's hint, plan and note hang on the turn it looked back from, not on whatever
+                # turn is last when it returns (that can be a stranger's in a public place).
+                return thinking(deep_request,on_guidance,target_turn_id or scope_turn or None)
         finally:
             with reflections_lock:reflections.discard(cancel)
             telemetry.end_capture(captured)
@@ -895,6 +918,83 @@ def install(g):
             with contextlib.suppress(Exception):voice_stopped(None)
         return {'turns':turns,'reflections':stopped,'streams':streams}
     g['F_STOP_WORK']=stop_work
+    def forget_person(account,timeout=5.0):
+        """Everything she kept from one account (f_origin speaker id): its turns in her history, the reflection
+        notes hung on them, and its memory (MemoryRuntime.forget_speaker). For a person who asks, or one who
+        abused it. Her own replies in those turns go with them."""
+        account=str(account or '').strip()
+        if not account:raise ValueError('an account id is required')
+        with g['_ws_active_lock']:
+            if g['_ws_active']:raise MemoryBusyError('She is answering; try again when the turn is over')
+        if g.get('_thinking_inflight') or reflections:
+            raise MemoryBusyError('She is reflecting; try again in a moment')
+        with g['_hist_lock']:
+            theirs=[t for t in g['CONVERSATION_HISTORY'] if (f_origin.speaker(t) or {}).get('id')==account]
+            # their sender tag ("… (@handle)]"): how a channel line of theirs is marked in a later turn's context
+            handles={m.group(1) for t in theirs for m in [re.search(r'\(@([^)\s]+)\)\]',t.get('f_user_text') or '')] if m}
+        tags=[f'(@{h})]' for h in handles]
+        def holds(text):return any(tag in text for tag in tags)
+        result=memory.forget_speaker(account,timeout=timeout,event_ids=['live-'+t['turn_id'] for t in theirs])
+        gone_events=set(result.get('event_ids') or ())
+        with g['_hist_lock']:
+            history=g['CONVERSATION_HISTORY']
+            gone={t['turn_id'] for t in history if (f_origin.speaker(t) or {}).get('id')==account}
+            history[:]=[t for t in history if t['turn_id'] not in gone]
+            # a later turn that recalled their words keeps none of it
+            recalled=0
+            for t in history:
+                if gone_events.intersection(t.get('f_sources') or ()):
+                    for key in ('f_memory_text','f_sources','f_retrieval'):t.pop(key,None)
+                    recalled+=1
+                # the channel lines a later turn was given ([频道里刚才的话]) can quote them
+                if t.get('context_inject') and holds(t['context_inject']):
+                    t.pop('context_inject',None);recalled+=1
+        if gone or recalled:g['_save_history']()
+        for tid in gone:
+            with contextlib.suppress(OSError):(folder/'discarded'/(re.sub(r'[^A-Za-z0-9_.-]','_',tid)[:120]+'.json')).unlink()
+        responses=0
+        # provider bodies and the role clients' receipts (f_roles: openrouter, alibaba, ollama, compat): a file
+        # of one of their turns (its metadata.turn_id) or one that cites one of their events (a memory write)
+        stores=[folder/'responses',*sorted(p for p in folder.glob('*_receipts') if p.is_dir())]
+        for store in stores if (gone or gone_events) else ():
+            for path in list(store.glob('*.json')) if store.is_dir() else ():
+                with contextlib.suppress(OSError,UnicodeDecodeError,ValueError):
+                    text=path.read_text(encoding='utf-8')
+                    data=json.loads(text)
+                    turn=(data.get('metadata') or {}).get('turn_id') if isinstance(data,dict) else None
+                    if turn in gone or any(ident in text for ident in gone_events):path.unlink();responses+=1
+        state_lock=g.get('_think_state_lock')
+        if gone and state_lock is not None:
+            with state_lock:
+                pending=g.get('_pending_think')
+                if isinstance(pending,tuple) and pending[1] in gone:g['_pending_think']=None
+        notes=0
+        log,lock=g.get('THINKING_LOG'),g.get('_think_lock')
+        if gone and isinstance(log,list) and lock is not None:
+            with lock:
+                kept=[e for e in log if e.get('after_turn_id') not in gone]
+                notes=len(log)-len(kept);log[:]=kept
+                if notes and callable(g.get('_save_thinking_log')):g['_save_thinking_log']()
+        return dict(result,turns=len(gone),reflection_notes=notes,recalled_in=recalled,provider_responses=responses)
+    g['F_FORGET_PERSON']=forget_person
+
+    @g['app'].route('/api/build_f/forget',methods=['POST'])
+    def forget_route():
+        request=g['request']
+        if request.headers.get('Origin'):
+            return g['jsonify']({'ok':False,'error':'Not from a web page.'}),403
+        if request.headers.get('X-Build-F-Action')!='forget-person':
+            return g['jsonify']({'ok':False,'error':'Explicit forget action required.'}),403
+        data=request.get_json(silent=True) if request.is_json else None
+        account=data.get('account') if isinstance(data,dict) else None
+        if not isinstance(account,(str,int)) or isinstance(account,bool) or not str(account).strip().isdigit():
+            return g['jsonify']({'ok':False,'error':'account: the Discord user id, digits only.'}),400
+        if data.get('confirmation')!='FORGET':
+            return g['jsonify']({'ok':False,'error':'Type FORGET to confirm.'}),400
+        try:
+            return g['jsonify'](forget_person(str(account).strip())),200
+        except MemoryBusyError as error:
+            return g['jsonify']({'ok':False,'error':str(error)}),409
     # B12: the reflection's 开口 (a proactive spoken turn) and the idle rhythm are
     # restored as in MekaHime's earlier companion builds when build_f.json enables them. Open turns
     # are metered as deep calls and archived as evidence. Self-continuation,
@@ -980,6 +1080,7 @@ def install(g):
             speech='\n'.join(x for x in [surface,deep] if x)
             if not speech.strip():return
             event={'id':'live-'+tid,'time':t['ts'],'user':'' if open_cue else t['f_user_text'],'assistant':speech,'source_kind':'conversation','cue':open_cue}
+            if t.get('origin'):event['origin']=t['origin']
             # The wipe holds the history lock while it runs: a wipe after this point drops the event (memory.archive).
             epoch=getattr(memory,'_wipes',None)
         # R21: the evidence snapshot is persisted outside the history lock, so a

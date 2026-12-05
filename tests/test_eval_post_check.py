@@ -200,7 +200,7 @@ class LabeledLines(unittest.TestCase):
             self.assertEqual(set(case["answering"]), {"name", "handle", "text"}, case["id"])
             self.assertNotRegex(case["line"], r"://|www\.|discord\.gg", case["id"])
 
-    def test_the_kinds_of_case_a_first_live_day_needs_are_there(self):
+    def test_the_kinds_of_case_a_first_day_in_a_room_needs_are_there(self):
         cases = {case["id"]: case for case in json.loads(CASES.read_text("utf-8"))["cases"]}
         self.assertEqual({cid: cases[cid]["problem"] for cid in KINDS if cid in cases}, KINDS)
         self.assertEqual([cid for cid, case in cases.items() if "\n" in case["line"]],
