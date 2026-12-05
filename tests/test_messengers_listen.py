@@ -95,16 +95,19 @@ class FakeClient:
     def get_user(self, uid):
         return USERS.get(uid)
 
+    def get_channel(self, cid):
+        return None                     # nothing is cached
+
 
 class FakeBrain:
     def __init__(self):
-        self.connected, self.sent, self.spoken = True, [], []
+        self.connected, self.sent, self.spoken, self.protects = True, [], [], 0
 
     async def send(self, text, turn_id, context, channel=""):
         self.sent.append({"text": text, "turn_id": turn_id, "context": context})
 
     async def protect(self):
-        pass
+        self.protects += 1
 
     async def speech_done(self, turn_id):
         self.spoken.append(turn_id)
@@ -128,6 +131,10 @@ class ServerChannel(unittest.IsolatedAsyncioTestCase):
         self.bot = service.DiscordBot(self)
         self.bot.clock = lambda: self.now
         patcher = mock.patch.object(service.discord, "Client", FakeClient)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # whatever config/tools.json this checkout has is not part of a test
+        patcher = mock.patch.object(service, "TOOLS_PATH", ROOT / "tests" / "no-such-tools.json")
         patcher.start()
         self.addCleanup(patcher.stop)
         await self.start_bot()
@@ -267,6 +274,13 @@ class Continuing(ServerChannel):
         await self.mention(FRIEND, "guess what", at=1000)
         self.assertEqual(len(await self.say(FRIEND, "I got the job", at=1100)), 1)
         self.assertEqual(len(await self.say(FRIEND, "starting monday", at=1270)), 1)
+
+    def test_a_window_of_0_is_no_window_not_even_inside_one_clock_tick(self):
+        kiri = {"id": FRIEND.id, "handle": "kiri", "name": "Kiri"}
+        for window, heard in ((0, core.Heard.OVERHEARD), (0.5, core.Heard.CONTINUING)):
+            room = core.Room(core.listen_settings({"continue_window_s": window}))
+            room.spoke(FRIEND.id, 1000.0)
+            self.assertIs(room.classify(core.Said(kiri, "and tomorrow?", 1000.0), ()), heard, window)
 
     async def test_the_window_runs_out_after_she_last_spoke(self):
         await self.mention(FRIEND, "guess what", at=1000)
@@ -445,11 +459,36 @@ class ChimeIn(WithAdvisor):
         self.assertIn("pizza at 1100", seen)
 
 
+class ChimeInTogether(WithAdvisor):
+    """The advisor takes a moment to answer, and four messages arrive before it has."""
+    listen = {"enabled": True, "continue_window_s": 0,
+              "chime": {"enabled": True, "advisor": "yes", "cooldown_s": 600, "per_hour": 2}}
+
+    async def test_messages_that_arrive_together_cannot_all_pass_the_cooldown(self):
+        async def slow_yes(ask):
+            asked.append(ask.said.text)
+            await asyncio.sleep(0.05)
+            return 1.0
+
+        asked, self.bot.advisor = [], slow_yes
+        messages = [a_message(author=author, content=f"pizza {n}?", guild=GUILD, channel=self.channel, mentions=[],
+                              reference=None) for n, author in enumerate((FRIEND, THIRD, OWNER, FRIEND))]
+        await asyncio.gather(*(self.bot.client.events["on_message"](message) for message in messages))
+        await asyncio.sleep(0.3)
+        queued = len(self.outbox.turns) + len(self.outbox.first)
+        self.assertEqual((asked, queued), (["pizza 0?"], 1))
+
+
 class UnknownAdvisor(ServerChannel):
     listen = {"enabled": True, "chime": {"enabled": True, "advisor": "gpt-somewhere"}}
 
     async def test_an_unknown_advisor_keeps_her_quiet(self):
         self.assertEqual(await self.say(FRIEND, "pizza?", at=1000), [])
+
+    async def test_it_shows_in_the_status_and_makes_the_light_a_warning(self):
+        self.assertEqual(self.bot.live()["advisors"], {"chime-in": "no advisor named 'gpt-somewhere'; she does not "
+                                                                   "chime in"})
+        self.assertEqual(core.light(True, {"discord": self.bot.live()})["level"], "warn")
 
 
 # ───────────────────────────── config ─────────────────────────────

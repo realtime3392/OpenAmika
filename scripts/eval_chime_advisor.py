@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import dataclasses
 import json
+import math
 import statistics
 import sys
 import time
@@ -49,8 +50,9 @@ def rates(cells):
 
 
 def percentile(values, q):
+    """The nearest-rank percentile: the smallest value with at least q of the values at or below it."""
     ordered = sorted(values)
-    return ordered[min(len(ordered) - 1, max(0, round(q * len(ordered) + 0.5) - 1))]
+    return ordered[min(len(ordered) - 1, max(0, math.ceil(round(q * len(ordered), 9)) - 1))]
 
 
 def latency(values):
