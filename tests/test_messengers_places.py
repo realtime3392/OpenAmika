@@ -2006,3 +2006,23 @@ class WhoSpoke(OpenRoom):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SoundTagsAsEmoji(unittest.TestCase):
+    """sfx_emoji: her sound tags as one emoji each in a text message; off by default."""
+
+    def test_a_tag_with_an_emoji_becomes_it_and_the_rest_are_dropped(self):
+        line = "Seriously.【Sigh】Fine, I'll go.【Light_cough】Bye【laughs 】"
+        self.assertEqual(core.her_text(line, True), "Seriously. \U0001F62E‍\U0001F4A8 Fine, I'll go. Bye \U0001F606")
+        self.assertEqual(core.her_text(line), "Seriously. Fine, I'll go. Bye")
+        self.assertEqual(core.replies_from("deep_done", {"speech": "Mm.【Yawn】"}, True), ["Mm. \U0001F971"])
+        self.assertEqual(core.replies_from("surface_done", {"reply": "【想想】"}, True), [])
+
+    def test_the_switch_is_read_from_the_file_and_off_without_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "m.json"
+            path.write_text('{"sfx_emoji": true}', "utf-8")
+            self.assertTrue(core.load_config(path)["sfx_emoji"])
+            path.write_text('{"sfx_emoji": "yes"}', "utf-8")
+            self.assertFalse(core.load_config(path)["sfx_emoji"])
+        self.assertFalse(core.default_config()["sfx_emoji"])

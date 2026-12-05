@@ -38,6 +38,14 @@ MAX_INCOMING = 2000                                   # longer messages are cut:
 # no space inside and a ".", ":" or "/" in it, optionally in <…> and with a "title". A tag before any other
 # parenthesis, "[casual_happy](laughs softly)", is still a tag.
 _SFX_RE = re.compile(r"【\s*[^】\n]{1,24}\s*】")
+# sfx_emoji: her sound tags as one emoji each in a text message, for the ones a text face can stand for. The
+# names are the nine of po_contract.SFX_NAMES (and a few of its aliases); Light_cough and Throat_clear have no
+# face that reads right, so they stay dropped like every other tag.
+SFX_EMOJI = {"laugh": "😆", "can_t_help_laughing": "🤣", "soft_hmph": "😤", "sigh": "😮\u200d💨",
+             "deep_breath": "😌", "yawn": "🥱", "sniff": "🥲"}
+_SFX_EMOJI_ALIAS = {"laughs": "laugh", "laughing": "laugh", "chuckle": "laugh", "giggle": "laugh",
+                    "cant_help_laughing": "can_t_help_laughing", "hmph": "soft_hmph", "sighs": "sigh",
+                    "breath": "deep_breath", "yawns": "yawn", "sniffle": "sniff", "sniffs": "sniff"}
 _TAG_RE = re.compile(r"\[\s*[A-Za-z][A-Za-z_\- ,]*?\s*(?:\d+(?:\.\d+)?\s*)?\]"
                      r"(?!\(\s*<?(?=[^\s()<>]*[.:/])(?:[^()\s<>]|\([^()\s]*\))+>?(?:\s+\"[^\"\n]*\")?\s*\))")
 _LANG_TAG_RE = re.compile(r"^\s*[（(]\s*(?:中文|日本語|日语|English|英文|英语)\s*[）)]\s*")
@@ -48,6 +56,7 @@ _FIELD_LINE_RE = re.compile(r"^\s*(status|tone|mode|reply)\s*[:：]\s*", re.I)  
 def default_config() -> dict:
     return {"discord": {"enabled": False, "token": "", "allowed_users": []},
             "telegram": {"enabled": False, "token": "", "allowed_users": []},
+            "sfx_emoji": False,
             "state": {"last_chat": None}}
 
 
@@ -92,6 +101,8 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
                 if unread:
                     log.warning(f"config: discord.listen has entries that are not read: {', '.join(unread[:20])} "
                                 f"in {path}. Each falls back to its default (docs/MESSENGERS.md, Places).")
+    if isinstance(raw.get("sfx_emoji"), bool):
+        cfg["sfx_emoji"] = raw["sfx_emoji"]
     state = raw.get("state")
     if isinstance(state, dict) and isinstance(state.get("last_chat"), dict):
         cfg["state"]["last_chat"] = dict(state["last_chat"])
@@ -205,10 +216,16 @@ def public_view(cfg: dict) -> dict:
 
 
 # ───────────────────────────── her words ─────────────────────────────
-def her_text(text: str) -> str:
-    """One of her lines as a plain text message."""
+def _sfx_as_emoji(match) -> str:
+    name = " ".join(match.group(0)[1:-1].split()).lower().replace(" ", "_").replace("-", "_")
+    emoji = SFX_EMOJI.get(_SFX_EMOJI_ALIAS.get(name, name))
+    return f" {emoji} " if emoji else " "
+
+
+def her_text(text: str, sfx_emoji: bool = False) -> str:
+    """One of her lines as a plain text message. sfx_emoji: a sound tag she has an emoji for becomes it."""
     t = _LANG_TAG_RE.sub("", str(text or ""))
-    t = _SFX_RE.sub(" ", t)
+    t = _SFX_RE.sub(_sfx_as_emoji if sfx_emoji else " ", t)
     t = _TAG_RE.sub(" ", t)
     t = t.replace("\\n", "\n")
     lines = []
@@ -1382,15 +1399,15 @@ class PostAsk:
 TERMINAL_EVENTS = ("end", "error", "dropped")     # dropped: the brain discarded the turn unfinished
 
 
-def replies_from(event: str, data: dict) -> list:
+def replies_from(event: str, data: dict, sfx_emoji: bool = False) -> list:
     """Her message(s) carried by one brain event. surface_done carries her quick line, deep_done her real
     reply (already deduplicated against the quick line by the brain); an error is told as a system line."""
     data = data or {}
     if event == "surface_done":
-        text = her_text(data.get("reply"))
+        text = her_text(data.get("reply"), sfx_emoji)
         return [text] if text else []
     if event == "deep_done":
-        text = her_text(data.get("speech"))
+        text = her_text(data.get("speech"), sfx_emoji)
         return [text] if text else []
     if event == "error":
         message = " ".join(str(data.get("message") or "the brain reported an error").split())

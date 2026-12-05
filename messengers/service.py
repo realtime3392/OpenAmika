@@ -520,7 +520,7 @@ class Outbox:
         async with turn.lock:                 # events arrive concurrently: "end" must wait for a send still in flight
             if turn.done.is_set():
                 return                        # it ended while this event waited for the lock
-            for text in replies_from(event, data):
+            for text in replies_from(event, data, bool(getattr(self.service, "cfg", {}).get("sfx_emoji"))):
                 await self._deliver(turn, text, system=(event == "error"))
             if event == "end" and turn.lines:
                 # Only a turn that ended well posts what it kept. One her brain dropped, or one that ended in

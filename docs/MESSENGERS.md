@@ -26,6 +26,14 @@ bots are online, or that none is set up yet.
 Nothing privileged is requested from Discord: DMs and @mentions carry their text without the
 "message content" intent. Listening in a server channel is the one exception.
 
+## Her sounds as emoji: `sfx_emoji`
+
+On the stage her sound tags (【Sigh】, 【Laugh】 …) play a sound. In a text message they are left out,
+unless `config/messengers.json` says `"sfx_emoji": true` (off by default). Then a tag that has a face
+becomes it, on Discord and Telegram alike: Laugh 😆, Can_t_help_laughing 🤣, Soft_hmph 😤, Sigh 😮‍💨,
+Deep_breath 😌, Yawn 🥱, Sniff 🥲. Light_cough and Throat_clear are still left out. Her voice is
+not affected. The post check and `never_say` see the line with its emoji.
+
 ## Who may text her
 
 Only the user ids on a platform's allow-list. Anyone else is told their id (once an hour) so you can add
