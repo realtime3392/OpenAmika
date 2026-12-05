@@ -216,10 +216,30 @@ def public_view(cfg: dict) -> dict:
 
 
 # ───────────────────────────── her words ─────────────────────────────
+def _sfx_emoji_for(tag: str) -> str:
+    """The emoji for one 【tag】 (its text without the brackets), or "" when it has none."""
+    name = " ".join(tag.split()).lower().replace(" ", "_").replace("-", "_")
+    return SFX_EMOJI.get(_SFX_EMOJI_ALIAS.get(name, name), "")
+
+
 def _sfx_as_emoji(match) -> str:
-    name = " ".join(match.group(0)[1:-1].split()).lower().replace(" ", "_").replace("-", "_")
-    emoji = SFX_EMOJI.get(_SFX_EMOJI_ALIAS.get(name, name))
+    emoji = _sfx_emoji_for(match.group(0)[1:-1])
     return f" {emoji} " if emoji else " "
+
+
+def sound_tags(event: str, data: dict, sfx_emoji: bool = False) -> str:
+    """What became of the sound tags in the reply a brain event carries, for the log: "Sigh → 😮‍💨, Light_cough
+    dropped". "" when the reply has none. The tags only, never her words. Control markers (【想想】) are not
+    sound tags."""
+    raw = (data or {}).get("reply" if event == "surface_done" else "speech" if event == "deep_done" else "")
+    out = []
+    for match in _SFX_RE.finditer(str(raw or "")):
+        tag = " ".join(match.group(0)[1:-1].split())
+        if not tag or tag in ("想想", "接着说"):
+            continue
+        emoji = _sfx_emoji_for(tag) if sfx_emoji else ""
+        out.append(f"{tag} → {emoji}" if emoji else f"{tag} dropped")
+    return ", ".join(out)
 
 
 def her_text(text: str, sfx_emoji: bool = False) -> str:

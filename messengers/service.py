@@ -50,7 +50,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core import (CONFIG_PATH, LIMITS, TERMINAL_EVENTS, TITLES, TOOLS_PATH, ChimeAsk, ChimeDecider, Heard,  # noqa: E402
                   ListenSettings, PersonTurns, Place, PostAsk, PostDecider, Room, Said, Trip, apply_update,
                   check_pieces, clipped, discord_mentions, incoming_text, light, listen_settings, load_config,
-                  never_said, place_for, public_text, public_view, replies_from, save_config, sender_tag,
+                  never_said, place_for, public_text, public_view, replies_from, save_config, sender_tag, sound_tags,
                   split_message, tools_enabled, turn_context, names_her)
 from advisors import (CHIME_ADVISORS, POST_ADVISORS, POST_LINE_CHARS, NoAdvice, never_a_problem,  # noqa: E402
                       never_chime, no_post_advisor)
@@ -520,7 +520,11 @@ class Outbox:
         async with turn.lock:                 # events arrive concurrently: "end" must wait for a send still in flight
             if turn.done.is_set():
                 return                        # it ended while this event waited for the lock
-            for text in replies_from(event, data, bool(getattr(self.service, "cfg", {}).get("sfx_emoji"))):
+            sfx_emoji = bool(getattr(self.service, "cfg", {}).get("sfx_emoji"))
+            tags = sound_tags(event, data, sfx_emoji)
+            if tags:
+                log.info(f"turn {turn_id}: sound tags: {tags}")
+            for text in replies_from(event, data, sfx_emoji):
                 await self._deliver(turn, text, system=(event == "error"))
             if event == "end" and turn.lines:
                 # Only a turn that ended well posts what it kept. One her brain dropped, or one that ended in

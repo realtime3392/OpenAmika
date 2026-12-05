@@ -2026,3 +2026,15 @@ class SoundTagsAsEmoji(unittest.TestCase):
             path.write_text('{"sfx_emoji": "yes"}', "utf-8")
             self.assertFalse(core.load_config(path)["sfx_emoji"])
         self.assertFalse(core.default_config()["sfx_emoji"])
+
+
+class SoundTagsInTheLog(unittest.TestCase):
+    """The log says what became of each sound tag in a reply, so a dropped one can be seen."""
+
+    def test_each_tag_is_named_with_its_emoji_or_as_dropped(self):
+        data = {"speech": "Fine.【Sigh】Okay.【Light_cough】【想想】"}
+        self.assertEqual(core.sound_tags("deep_done", data, True), "Sigh → \U0001F62E‍\U0001F4A8, Light_cough dropped")
+        self.assertEqual(core.sound_tags("deep_done", data, False), "Sigh dropped, Light_cough dropped")
+        self.assertEqual(core.sound_tags("surface_done", {"reply": "Hi.【Laugh】"}, True), "Laugh → \U0001F606")
+        self.assertEqual(core.sound_tags("deep_done", {"speech": "No tags."}, True), "")
+        self.assertEqual(core.sound_tags("end", {}, True), "")

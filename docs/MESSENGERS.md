@@ -34,6 +34,9 @@ becomes it, on Discord and Telegram alike: Laugh 😆, Can_t_help_laughing 🤣,
 Deep_breath 😌, Yawn 🥱, Sniff 🥲. Light_cough and Throat_clear are still left out. Her voice is
 not affected. The post check and `never_say` see the line with its emoji.
 
+Whether the switch is on or not, the log says what became of the tags of each reply that had any,
+never her words: `turn msg-…: sound tags: Sigh → 😮‍💨, Light_cough dropped`.
+
 ## Who may text her
 
 Only the user ids on a platform's allow-list. Anyone else is told their id (once an hour) so you can add
