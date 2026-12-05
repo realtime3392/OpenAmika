@@ -31,17 +31,21 @@ Nothing privileged is requested from Discord: DMs and @mentions carry their text
 Only the user ids on a platform's allow-list. Anyone else is told their id (once an hour) so you can add
 them, and nothing of theirs reaches her. The lists and tokens live in `config/messengers.json`
 (git-ignored; `config/messengers.example.json` shows the shape). A file edited by hand is picked up within
-a few seconds.
+a few seconds. The one exception is a Discord channel you open to everyone on purpose: a place with
+`hear: "humans"` (see *Places* below).
 
 In a server channel every speaker's message starts with the same tag, `[Discord: Name (@handle)]`, his
 included, and her context says once which handle is his. In a DM his messages carry no tag and the context
 says the message is his; anyone else's DM is tagged.
 
 **Other companions and bots.** On Discord another companion is a bot account. Put its user id on the
-allow-list and she hears it and can @mention it, like anyone else. A bot that is not on the list is
-ignored silently (no "your id is…" hint), and she never reads her own messages. So that two companions
-cannot answer each other forever, she answers bot accounts at most 3 times in a row in one channel; after
-that she is quiet toward bots there until a person speaks.
+allow-list and she hears it like anyone else. A bot that is not on the list is ignored silently (no "your
+id is…" hint), and she never reads her own messages. So that two companions cannot answer each other
+forever, she answers bot accounts at most 3 times in a row in one channel; after that she is quiet toward
+bots there until a person speaks. She never pings a bot account, in any channel: `@handle` in her words
+becomes a real mention only for a person, and a companion's name or handle stays the plain text she wrote.
+Her note about who she can @ leaves bot accounts out for the same reason. In a channel that hears every
+human (a place with `hear: "humans"`, below) bot accounts never start a turn at all.
 
 ## Listening in a server channel (optional)
 
@@ -149,6 +153,109 @@ P(YES) for each case. Run it after changing the state text, the question or the 
 `messengers/advisors.py` `CHIME_ADVISORS`: it takes `AdvisorSettings` (`advisor_url` and `advisor_timeout_s`, never a
 decision knob) and returns `async (ChimeAsk) -> float`, P(YES). Any model that
 answers a probability plugs in the same way, and eagerness keeps its meaning.
+
+## Places: different rules in different channels
+
+Everything above is one set of rules for every server channel the bot can see. A **place** is one channel
+with rules of its own, so she can be open to everyone in one public community channel, deaf in the rest of
+that server, and unchanged on the owner's server. Places are written in `config/messengers.json` by hand:
+the Setup page does not show them, and a save from it leaves them as they are. (`POST /api/config` with
+`discord.listen.places` or `discord.listen.servers` replaces that whole map.) Without `places` and
+`servers` nothing changes.
+
+`discord.listen.places` maps a **channel id** to the overrides for that channel. Every key is optional, and
+a key a place leaves out follows `discord.listen`.
+
+| Key | Values | What it does in that channel |
+|---|---|---|
+| `hear` | `"allowlist"` (default), `"humans"` | Who is heard. `"humans"`: every human account that speaks there, no allow list needed. |
+| `name_wake` | `true` (default), `false` | `false`: her bare name or a nickname no longer makes a message *continuing*. An @mention, a Discord reply to her, and the person she is talking with going on inside the window still do. |
+| `reply_to` | `false` (default), `true` | `true`: the first message of her answer is sent as a Discord reply to the message it answers. |
+| `continue_window_s`, `context_messages` | as in `listen` | That channel's own window and number of background lines. |
+| `chime` | `enabled`, `eagerness`, `cooldown_s`, `per_hour` | Any of these overrides `listen.chime` there, and gives the channel its own chime-in budget. The advisor, its URL and `eagerness_toward` stay those of `listen.chime`. |
+
+`discord.listen.servers` maps a **server (guild) id** to `{"only_places": true}`. On that server she is deaf
+outside the channels listed in `places`: a message there is not heard, not kept as a background line, never
+answered and never put to the chime-in advisor, an @mention of her does nothing, and nobody is sent the
+allow-list hint. Without it (the default) the unlisted channels of a server follow `discord.listen`.
+
+What each setting means in practice:
+
+- **`hear: "humans"`.** A person who is not on the allow list is heard like one who is, and is never sent
+  the "I only answer people on my allow list" hint there. The people she can @ in that channel are the
+  people in the room rather than the allow list: the owner, whoever wrote the message, and the people who
+  wrote its recent background lines. DMs do not change anywhere: the allow list, and the hint for anyone
+  else.
+- **Bot accounts where every human is heard.** A bot account never starts a turn there and is never put to
+  the chime-in advisor, on the allow list or not: bots do not address bots. Its messages are kept as
+  background lines, so when a person next speaks to her she knows what a companion said. Like any
+  background line, one that @mentions or replies to someone else ends the conversation she was in. In an
+  `allowlist` place, and in a channel that is not a place, an allow-listed bot is answered as described
+  under *Who may text her*.
+- **`reply_to`.** The reply pings the author of the message it answers, so the right person is addressed
+  whatever she wrote. Only the first message of a turn is a reply; the rest of that turn are plain
+  messages, and a line she starts herself is never a reply. If Discord refuses the reply (the message was
+  deleted, or the bot may not read the channel's history), the same words are sent as a plain message.
+- **Chime-in budgets.** A place with a `chime` block counts its own cooldown and its own chimes per hour.
+  All other channels share the one budget of `listen.chime`. A busy public channel therefore cannot use up
+  her chime-ins at home, and the other way round. `"chime": {"enabled": false}` keeps her from chiming in
+  in one channel while it stays on elsewhere.
+- **Without listening.** With `listen.enabled` off, or without the Message Content Intent, she answers
+  @mentions only. `hear`, `reply_to` and `only_places` still apply to those mentions; `name_wake`, the
+  window, background lines and chime-in need listening.
+- **Threads.** A thread has a channel id of its own. It is a place only when it is listed, and on a server
+  with `only_places` she is deaf in the threads of a place too.
+
+A public community channel, where many people and other companions meet, next to the owner's own server:
+
+```json
+"discord": {
+  "enabled": true, "token": "…", "allowed_users": [123], "owner": "123",
+  "listen": {
+    "enabled": true,
+    "nicknames": ["Ami"],
+    "chime": { "enabled": false, "advisor": "never", "cooldown_s": 900, "per_hour": 2 },
+    "places": {
+      "222222222222222222": { "hear": "humans", "name_wake": false, "reply_to": true }
+    },
+    "servers": {
+      "111111111111111111": { "only_places": true }
+    }
+  }
+}
+```
+
+`111111111111111111` is the community server and `222222222222222222` its one channel she takes part in. To
+copy an id, turn on *Settings → Advanced → Developer Mode* in Discord, then right-click the server or the
+channel and choose *Copy Server ID* or *Copy Channel ID*. In that channel anyone may @mention her or reply
+to her, her name alone does not call her (in a room full of companions, people talk *about* them), and her
+answer is a reply to the person who asked. In every other channel of that server nothing reaches her. On the
+owner's server nothing changes. Add a `chime` block to the place if she should also join in unasked there.
+
+That example needs these from Discord:
+
+- Bot permissions in the channel: **View Channels**, **Send Messages** and **Read Message History**.
+  Discord refuses a reply from a bot that may not read the channel's history, and she would fall back to
+  plain messages.
+- The privileged **Message Content Intent** (Developer Portal → *Bot → Privileged Gateway Intents*), as for
+  any listening: without it she only gets the text of messages that @mention her.
+
+Values are checked when the file is read. Ids must be digits, numbers are clamped like those of `listen`,
+and an entry that is not read (an id that is not a number, a key that is not known, a `hear` that is not
+one of the two values, a flag that is not `true` or `false`) is dropped and named in one warning, for example
+`config: discord.listen has entries that are not read: places.222222222222222222.hear`. A dropped key means
+its default, so a mistyped `hear` leaves the channel on the allow list. A change to `places` or `servers`
+restarts the Discord bot, like any change to `listen`. The log line of each turn names the rules of its
+place: `discord #lobby (place: hear humans, no name wake, replies): addressed · @handle`.
+
+What places do not change (yet):
+
+- Her per-turn note still describes every server channel as a channel on the owner's own server, and it
+  does not say which speakers are companions.
+- A line she starts herself still goes to the chat she last answered in. After she answers in a public
+  place, that is the public place.
+- All her text turns still share one queue, one at a time, and a place has no limit on how many turns
+  people may start. Each answered turn enters her history and memory like any other.
 
 ## How a message becomes a turn
 

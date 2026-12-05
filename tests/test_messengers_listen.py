@@ -38,15 +38,23 @@ STRANGER = person(3, "lurker", "Lurker")
 COMPANION = SimpleNamespace(id=7, name="mira_bot", display_name="Mira", bot=True)
 OTHER_BOT = SimpleNamespace(id=8, name="musicbot", display_name="MusicBot", bot=True)
 USERS = {u.id: u for u in (OWNER, FRIEND, THIRD, STRANGER, COMPANION, OTHER_BOT)}
-GUILD = SimpleNamespace(me=SimpleNamespace(display_name="Amika"))
+GUILD = SimpleNamespace(id=500, me=SimpleNamespace(display_name="Amika"))
 SERVER_TAG = re.compile(r"^\[Discord: [^\]]+ \(@[\w.]+\)\] ")
+
+
+async def settle():
+    """Let what a message or a brain event set going finish: the turn worker, a typing indicator closing, a turn
+    leaving the outbox. Several loop passes, and 10 ms is not always that many (Windows timers tick at 15.6 ms)."""
+    await asyncio.sleep(0.05)
 
 
 class FakeChannel:
     def __init__(self, cid=50, name="general"):
         self.id, self.name, self.sent, self.typing_now = cid, name, [], 0
+        self.sends = []                 # one dict per message: its text and what else send() was given
 
-    async def send(self, text, allowed_mentions=None):
+    async def send(self, text, allowed_mentions=None, **how):
+        self.sends.append({"text": text, "allowed_mentions": allowed_mentions, **how})
         self.sent.append(text)
 
     @contextlib.asynccontextmanager
@@ -134,23 +142,30 @@ class ServerChannel(unittest.IsolatedAsyncioTestCase):
     async def last_chat(self):
         return None
 
-    async def say(self, author, text, *, at=None, answer_at=None, mentions=(), reply_to=None, dm=False):
-        """One message into the channel (or a DM); she answers every turn she is sent with "mm", at
-        answer_at if given. Returns the brain turns it caused."""
+    async def say(self, author, text, *, at=None, answer_at=None, mentions=(), reply_to=None, dm=False,
+                  channel=None, guild=GUILD, quick="", answer="mm"):
+        """One message into the channel (or a DM, or another `channel` of `guild`); she answers every turn she
+        is sent with `answer` (after the quick line `quick`, if given), at answer_at if given. Returns the
+        brain turns it caused; the message itself is kept as self.said."""
         if at is not None:
             self.now = at
         before = len(self.brain.sent)
-        message = SimpleNamespace(author=author, content=text, guild=None if dm else GUILD,
-                                  channel=FakeChannel(99, "dm") if dm else self.channel, mentions=list(mentions),
+        message = SimpleNamespace(author=author, content=text, guild=None if dm else guild,
+                                  channel=FakeChannel(99, "dm") if dm else channel or self.channel,
+                                  mentions=list(mentions),
                                   reference=SimpleNamespace(resolved=reply_to) if reply_to else None)
+        message.to_reference = lambda **how: SimpleNamespace(to=message, **how)
+        self.said = message
         await self.bot.client.events["on_message"](message)
-        await asyncio.sleep(0.01)
+        await settle()
         if answer_at is not None:
             self.now = answer_at
         for turn_id in list(self.outbox.turns):
-            await self.outbox.on_event("deep_done", {"turn_id": turn_id, "speech": "mm"})
+            if quick:
+                await self.outbox.on_event("surface_done", {"turn_id": turn_id, "reply": quick})
+            await self.outbox.on_event("deep_done", {"turn_id": turn_id, "speech": answer})
             await self.outbox.on_event("end", {"turn_id": turn_id})
-        await asyncio.sleep(0.01)
+        await settle()
         return self.brain.sent[before:]
 
     async def mention(self, author, text, **kw):
@@ -187,10 +202,10 @@ class Dropped(ServerChannel):
 
     async def test_a_line_she_started_herself_stops_typing_as_soon_as_it_is_dropped(self):
         await self.outbox.on_event("begin", {"turn_id": "open-1", "proactive": True})
-        await asyncio.sleep(0.01)
+        await settle()
         self.assertEqual(self.channel.typing_now, 1)
         await self.outbox.on_event("dropped", {"turn_id": "open-1"})
-        await asyncio.sleep(0.01)
+        await settle()
         self.assertEqual(self.channel.typing_now, 0)
         self.assertNotIn("open-1", self.outbox.turns)
         self.assertEqual(self.channel.sent, [])
@@ -199,10 +214,10 @@ class Dropped(ServerChannel):
         message = SimpleNamespace(author=FRIEND, content=f"<@{HER.id}> first", guild=GUILD, channel=self.channel,
                                   mentions=[HER], reference=None)
         await self.bot.client.events["on_message"](message)
-        await asyncio.sleep(0.01)
+        await settle()
         [turn_id] = list(self.outbox.turns)
         await self.outbox.on_event("dropped", {"turn_id": turn_id})
-        await asyncio.sleep(0.01)
+        await settle()
         self.assertEqual(self.outbox.turns, {})
         self.assertEqual(self.channel.typing_now, 0)
         self.assertEqual(len(await self.mention(FRIEND, "second", at=2000)), 1)

@@ -2,9 +2,10 @@
 
 Config (config/messengers.json: tokens, allow-lists, the last chat she talked in), her words as plain text,
 splitting a long reply to a platform's message limit, what each brain event means for a text channel, and
-how she hears a Discord server channel she listens in (addressed, continuing, overheard).
-service.py wires these to the brain, Discord and Telegram; tests/test_messengers.py and
-tests/test_messengers_listen.py cover this file.
+how she hears a Discord server channel she listens in (addressed, continuing, overheard), and the rules of
+one channel when discord.listen.places gives it its own (a place).
+service.py wires these to the brain, Discord and Telegram; tests/test_messengers.py,
+tests/test_messengers_listen.py and tests/test_messengers_places.py cover this file.
 """
 from __future__ import annotations
 
@@ -74,6 +75,10 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
                     log.error(f"config: discord.listen.chime.advisor is {advisor!r}, which is gone. Set it to "
                               f"{RETIRED_CHIME_ADVISORS[advisor]!r} in {path} (see docs/MESSENGERS.md). Until then "
                               "chime-in is off (advisor never).")
+                unread = unread_places(block["listen"])
+                if unread:
+                    log.warning(f"config: discord.listen has entries that are not read: {', '.join(unread[:20])} "
+                                f"in {path}. Each falls back to its default (docs/MESSENGERS.md, Places).")
     state = raw.get("state")
     if isinstance(state, dict) and isinstance(state.get("last_chat"), dict):
         cfg["state"]["last_chat"] = dict(state["last_chat"])
@@ -113,7 +118,8 @@ def parse_ids(value) -> list:
 def apply_update(cfg: dict, update: dict) -> dict:
     """A new config from the Setup page's form. Per platform: `enabled`, `allowed_users`, and `token` only
     when a non-empty one was typed (a blank field keeps the saved token; `clear_token` removes it).
-    Discord also takes `listen`: only the fields given change (and only those in `listen.chime`)."""
+    Discord also takes `listen`: only the fields given change (and only those in `listen.chime`), so the
+    `places` and `servers` the Setup page does not show are kept as saved."""
     out = json.loads(json.dumps(cfg))
     for platform in PLATFORMS:
         block = update.get(platform) if isinstance(update, dict) else None
@@ -214,11 +220,14 @@ def sender_tag(platform: str, sender: dict) -> str:
 
 
 def discord_mentions(text: str, people: list) -> str:
-    """@handle or @name in her words as a real Discord mention, for the people she may call on."""
+    """@handle or @name in her words as a real Discord mention, for the people she may call on. A bot account
+    is never one of them: its @handle stays the plain text she wrote. A handle wins over a display name
+    spelled the same, since anyone can pick a display name."""
     names = {}
-    for person in people or []:
-        names[person["handle"].lower()] = person["id"]
-        names[person["name"].lower()] = person["id"]
+    for key in ("name", "handle"):
+        for person in people or []:
+            if person[key] and not person.get("is_bot"):
+                names[person[key].lower()] = person["id"]
     if not names:
         return text
     pattern = "|".join(re.escape(name) for name in sorted(names, key=len, reverse=True))
@@ -262,6 +271,7 @@ def turn_context(platform: str, sender: dict = None, people: list = None, owner:
         text += "\n[对你说的] 这条是对方直接回复你上一条消息的，是对你说的。"
     if owner:
         text += f"\n[在场的人] @{owner['handle']}（{owner['name']}）就是他本人，和你住在一起的那个人；频道里别的人都不是他。"
+    people = [p for p in people or [] if not p.get("is_bot")]     # discord_mentions never pings a bot account
     if people:
         who = "、".join(f"@{p['handle']}（{p['name']}）" for p in people)
         text += f"\n[点名] 这个频道里想把话说给某个人时，写 @账号，对方才会收到提醒：{who}。需要的时候才用，不用每句都叫。"
@@ -277,7 +287,7 @@ HEARD_LINE_CHARS = 300
 
 
 class Heard(enum.Enum):
-    """What one allow-listed author's server-channel message is to her. Only OVERHEARD goes unanswered."""
+    """What one server-channel message from an author she hears is to her. Only OVERHEARD goes unanswered."""
     ADDRESSED = "addressed"        # an @mention of her or a Discord reply to one of her messages (a DM too)
     CONTINUING = "continuing"      # her name, or the person she is talking with going on inside the window
     CHIMING_IN = "chiming_in"      # overheard, but the chime-in decider let her join
@@ -347,6 +357,8 @@ class ListenSettings:
     context_messages: int = 8
     nicknames: tuple = ()
     chime: ChimeSettings = field(default_factory=ChimeSettings)
+    places: dict = field(default_factory=dict)     # "<channel id>" -> that channel's overrides (stored_places)
+    servers: dict = field(default_factory=dict)    # "<guild id>" -> {"only_places": bool} (stored_servers)
 
 
 def _bounded(value, default, low, high, kind=float):
@@ -384,12 +396,19 @@ def listen_settings(raw) -> ListenSettings:
                             advisor_timeout_s=_bounded(chime.get("advisor_timeout_s"), base_chime.advisor_timeout_s,
                                                        0.1, 30),
                             eagerness=_bounded(chime.get("eagerness"), base_chime.eagerness, 0.0, 1.0),
-                            eagerness_toward=_eagerness_toward(chime.get("eagerness_toward"))))
+                            eagerness_toward=_eagerness_toward(chime.get("eagerness_toward"))),
+        places=stored_places(raw.get("places")),
+        servers=stored_servers(raw.get("servers")))
 
 
 def listen_block(settings: ListenSettings) -> dict:
+    """discord.listen as a dict. `places` and `servers` are left out while empty, so a config without them
+    is saved and shown as it was before they existed."""
     block = dataclasses.asdict(settings)
     block["nicknames"] = list(settings.nicknames)
+    for key in ("places", "servers"):
+        if not block[key]:
+            del block[key]
     return block
 
 
@@ -416,10 +435,133 @@ def stored_listen(raw) -> dict:
     return block
 
 
+# ───────────────────────────── places: one channel's own rules ─────────────────────────────
+HEAR_MODES = ("allowlist", "humans")       # who is heard in a place: the allow list, or every human account
+PLACE_NUMBERS = {"continue_window_s": (0, 3600, float), "context_messages": (0, 50, int)}
+PLACE_CHIME_NUMBERS = {"eagerness": (0.0, 1.0, float), "cooldown_s": (0, 86400, float), "per_hour": (0, 60, int)}
+MAX_PLACES, MAX_SERVERS = 200, 50
+
+
+def _snowflake(key) -> str:
+    """A Discord channel or guild id as a config key: digits. "" for anything else."""
+    key = str(key).strip()
+    return key if re.fullmatch(r"\d{1,20}", key) and int(key) > 0 else ""
+
+
+def _numbers(entry: dict, limits: dict) -> dict:
+    """The keys of `limits` that `entry` gives a number for, clamped."""
+    given = {key: _bounded(entry.get(key), None, low, high, kind) for key, (low, high, kind) in limits.items()}
+    return {key: number for key, number in given.items() if number is not None}
+
+
+def stored_places(raw) -> dict:
+    """discord.listen.places as the service keeps and saves it: "<channel id>" -> the overrides that channel
+    gives, and only those, so a key a place leaves out keeps following discord.listen. Dropped: an entry that
+    is not {…} under a channel id, a key that is not known, and a value that is not of its kind (a `hear`
+    outside HEAR_MODES, a flag that is not true or false). Numbers are clamped as in listen_settings.
+    unread_places names what was dropped."""
+    places = {}
+    for key, entry in (raw.items() if isinstance(raw, dict) else ()):
+        key = _snowflake(key)
+        if not key or not isinstance(entry, dict) or key in places or len(places) >= MAX_PLACES:
+            continue
+        place = {}
+        if isinstance(entry.get("hear"), str) and entry["hear"] in HEAR_MODES:
+            place["hear"] = entry["hear"]
+        place.update({flag: entry[flag] for flag in ("name_wake", "reply_to") if isinstance(entry.get(flag), bool)})
+        place.update(_numbers(entry, PLACE_NUMBERS))
+        if isinstance(entry.get("chime"), dict):
+            chime = {"enabled": entry["chime"]["enabled"]} if isinstance(entry["chime"].get("enabled"), bool) else {}
+            chime.update(_numbers(entry["chime"], PLACE_CHIME_NUMBERS))
+            if chime:
+                place["chime"] = chime
+        places[key] = place
+    return places
+
+
+def stored_servers(raw) -> dict:
+    """discord.listen.servers as kept and saved: "<guild id>" -> {"only_places": true or false}."""
+    servers = {}
+    for key, entry in (raw.items() if isinstance(raw, dict) else ()):
+        key = _snowflake(key)
+        if key and isinstance(entry, dict) and key not in servers and len(servers) < MAX_SERVERS:
+            servers[key] = {"only_places": entry["only_places"]} if isinstance(entry.get("only_places"), bool) else {}
+    return servers
+
+
+def unread_places(raw) -> list:
+    """What of discord.listen.places and .servers is not read, as paths ("places.123.hear"), for the log. A
+    mistyped `hear` leaves that channel on the allow list, where a stranger who @mentions her is sent the
+    allow-list hint in front of everyone, so whoever wrote the file should hear of it."""
+    raw, unread = raw if isinstance(raw, dict) else {}, []
+    for name, stored in (("places", stored_places), ("servers", stored_servers)):
+        given = raw.get(name)
+        if not isinstance(given, dict):
+            unread += [name] if given is not None else []
+            continue
+        kept = stored(given)
+        for key, entry in given.items():
+            key = str(key).strip()
+            if key not in kept or not isinstance(entry, dict):
+                unread.append(f"{name}.{key}")
+                continue
+            for field_name, value in entry.items():
+                if field_name not in kept[key]:
+                    unread.append(f"{name}.{key}.{field_name}")
+                elif field_name == "chime":
+                    unread += [f"{name}.{key}.chime.{k}" for k in value if k not in kept[key]["chime"]]
+    return unread
+
+
+@dataclass(frozen=True)
+class Place:
+    """The rules of one server channel: discord.listen with that channel's entry in listen.places laid over
+    it. A channel without an entry gets Place(listen): the rules of discord.listen and the allow list, as
+    before there were places."""
+    listen: ListenSettings = field(default_factory=ListenSettings)   # window, context lines, chime as they hold here
+    listed: bool = False           # the channel has an entry in listen.places
+    hear: str = "allowlist"        # "humans": every human account speaking here is heard, no allow list needed
+    name_wake: bool = True         # her bare name or a nickname makes a message "continuing"
+    reply_to: bool = False         # her first message of a turn is a Discord reply to the message it answers
+    own_chime: bool = False        # it has chime overrides, so it paces its chime-ins by itself
+    deaf: bool = False             # not a place, on a server with only_places: nothing said here exists for her
+
+    @property
+    def note(self) -> str:
+        """For the log line of a turn: the rules that applied, "" in a channel without an entry."""
+        if not self.listed:
+            return ""
+        return (f" (place: hear {self.hear}{'' if self.name_wake else ', no name wake'}"
+                f"{', replies' if self.reply_to else ''})")
+
+
+def place_for(listen: ListenSettings, channel_id, guild_id=None) -> Place:
+    """The rules of a server channel. Only the channel itself counts: a thread has its own id, so it is a
+    place only when it is listed too."""
+    entry = listen.places.get(str(channel_id))
+    if entry is None:
+        return Place(listen, deaf=bool(listen.servers.get(str(guild_id), {}).get("only_places")))
+    here = dataclasses.replace(listen, chime=dataclasses.replace(listen.chime, **entry.get("chime", {})),
+                               **{key: entry[key] for key in PLACE_NUMBERS if key in entry})
+    return Place(here, listed=True, hear=entry.get("hear", "allowlist"), name_wake=entry.get("name_wake", True),
+                 reply_to=entry.get("reply_to", False), own_chime="chime" in entry)
+
+
+def present_people(sender: dict, lines=(), owner: dict = None) -> list:
+    """Who she may call on in a place that hears every human: the owner, the sender and whoever wrote the
+    room's recent lines, each once. The rest of the allow list is left out (they may never have been in
+    that channel), and so is every bot account."""
+    people = {}
+    for person in (owner, sender, *(said.author for said in lines)):
+        if person and not person.get("is_bot"):
+            people.setdefault(person["id"], person)
+    return list(people.values())
+
+
 @dataclass(frozen=True)
 class Said:
-    """One server-channel message from an allow-listed author, as the classifier needs it."""
-    author: dict                   # {id, handle, name}
+    """One server-channel message from an author she hears, as the classifier needs it."""
+    author: dict                   # {id, handle, name, is_bot}
     text: str
     at: float
     mentions_her: bool = False
