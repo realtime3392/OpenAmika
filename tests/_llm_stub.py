@@ -1,18 +1,20 @@
-"""Tiny real HTTP servers that speak just enough of the OpenAI chat protocol, so a test can prove which server a
-request reached and what it carried."""
+"""Tiny real HTTP servers that speak just enough of the OpenAI chat protocol (and a decision server's /decide),
+so a test can prove which server a request reached and what it carried."""
 import json
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
 class LlmStub:
-    def __init__(self, models=(), reply="ok", refuse=0, usage=None, host="127.0.0.1"):
+    def __init__(self, models=(), reply="ok", refuse=0, usage=None, host="127.0.0.1", delay=0.0):
         """refuse: an HTTP status to answer every request with (401 for a server that wants a key). usage: the usage
         object of every answer (default: 5 prompt tokens and 1 completion token, no charge). host: the one address
         it listens on ("::1" for a server on IPv6 only; OSError where the machine has none)."""
-        self.requests = []
-        stub, stub_models, stub_reply = self, list(models), reply
+        self.requests, self.reply, self.logprobs = [], reply, None    # logprobs: the choice's logprobs.content
+        self.decide = None                                            # the JSON a POST …/decide answers; None is a 503
+        stub, stub_models = self, list(models)
         stub_usage = usage or {"prompt_tokens": 5, "completion_tokens": 1}
 
         class Handler(BaseHTTPRequestHandler):
@@ -40,14 +42,23 @@ class LlmStub:
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 self._record(body)
+                time.sleep(delay)
+                if self.path.endswith("/decide") and not refuse:
+                    if stub.decide is None:
+                        self.send_error(503)
+                    else:
+                        self._json(stub.decide)
+                    return
                 if refuse or not body.get("stream"):
-                    self._json({"model": body["model"], "choices": [{"message": {"content": stub_reply}, "finish_reason": "stop"}],
-                                "usage": stub_usage})
+                    choice = {"message": {"content": stub.reply}, "finish_reason": "stop"}
+                    if stub.logprobs is not None:
+                        choice["logprobs"] = {"content": stub.logprobs}
+                    self._json({"model": body.get("model"), "choices": [choice], "usage": stub_usage})
                     return
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
-                rows = [{"model": body["model"], "choices": [{"delta": {"content": stub_reply}, "finish_reason": None}]},
+                rows = [{"model": body["model"], "choices": [{"delta": {"content": stub.reply}, "finish_reason": None}]},
                         {"model": body["model"], "choices": [{"delta": {}, "finish_reason": "stop"}]},
                         {"choices": [], "usage": stub_usage}]
                 for row in rows:

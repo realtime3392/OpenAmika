@@ -40,10 +40,10 @@ from aiohttp import web
 import socketio
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from core import (CHIME_JUDGES, CONFIG_PATH, LIMITS, TERMINAL_EVENTS, TITLES, ChimeAsk, ChimeGate, Heard,  # noqa: E402
+from core import (CONFIG_PATH, LIMITS, TERMINAL_EVENTS, TITLES, ChimeAsk, ChimeDecider, Heard,  # noqa: E402
                   ListenSettings, Room, Said, apply_update, discord_mentions, incoming_text, light, listen_settings,
-                  load_config, never_chime, public_view, replies_from, save_config, sender_tag, split_message,
-                  turn_context)
+                  load_config, public_view, replies_from, save_config, sender_tag, split_message, turn_context)
+from advisors import CHIME_ADVISORS, never_chime  # noqa: E402
 
 try:
     import discord
@@ -184,7 +184,7 @@ class BrainLink:
             self.connected = False
             log.info("brain: link lost")
 
-        for event in ("begin", "surface_done", "deep_done", "end", "error"):
+        for event in ("begin", "surface_done", "deep_done", "end", "error", "dropped"):
             async def handler(data=None, _event=event):
                 await self.service.outbox.on_event(_event, data or {})
             sio.on(event, handler)
@@ -359,6 +359,7 @@ def _person(user):
 
 class DiscordBot(Bot):
     platform = "discord"
+    bot_turns = 3       # answers to bot accounts in a row, per channel, before a person must speak
 
     def __init__(self, service):
         super().__init__(service)
@@ -367,8 +368,9 @@ class DiscordBot(Bot):
         self.listen = ListenSettings()
         self.listening = False          # the gateway really sends her server messages that do not @mention her
         self.rooms = {}
-        self.gate = ChimeGate(self.listen.chime)
-        self.judge = never_chime
+        self.bot_streak, self.bot_streak_logged = {}, {}    # per channel: answers to bots since a person spoke
+        self.decider = ChimeDecider(self.listen.chime)
+        self.advisor = never_chime
         self.clock = time.monotonic
 
     async def _people(self):
@@ -386,11 +388,13 @@ class DiscordBot(Bot):
         await self.stop()
         self.allowed = set(allowed)
         self.listen = listen_settings(self.service.cfg["discord"].get("listen"))
-        self.rooms, self.gate = {}, ChimeGate(self.listen.chime)
-        self.judge = CHIME_JUDGES.get(self.listen.chime.judge)
-        if self.judge is None:
-            log.warning(f"discord: no chime-in judge named {self.listen.chime.judge!r}; she does not chime in")
-            self.judge = never_chime
+        self.rooms, self.decider = {}, ChimeDecider(self.listen.chime)
+        self.bot_streak, self.bot_streak_logged = {}, {}
+        build = CHIME_ADVISORS.get(self.listen.chime.advisor)
+        if build is None:
+            log.warning(f"discord: no chime-in advisor named {self.listen.chime.advisor!r}; she does not chime in")
+            build = CHIME_ADVISORS["never"]
+        self.advisor = build(self.listen.chime.advisor_settings)
         self.status = {"enabled": True, "connected": False, "name": "", "error": "", "listen": "off"}
         if discord is None:
             self.status["error"] = "discord.py is not installed in the speech python (pip install discord.py)"
@@ -451,8 +455,22 @@ class DiscordBot(Bot):
         await super().stop()
 
     async def _on_message(self, message):
-        if message.author.bot or self.client is None:
+        if self.client is None or message.author.id == getattr(self.client.user, "id", None):
             return
+        if message.author.bot:
+            # Other companions are bot accounts. The allow list decides who she hears, bot or person;
+            # a bot that is not on it is ignored without the "ask the owner" hint a person gets.
+            if message.author.id not in self.allowed:
+                return
+            if self.bot_streak.get(message.channel.id, 0) >= self.bot_turns:
+                if not self.bot_streak_logged.get(message.channel.id):
+                    self.bot_streak_logged[message.channel.id] = True
+                    log.info(f"discord: {self.bot_turns} answers to bots in a row with no person speaking; "
+                             "quiet toward bots here until a person speaks")
+                return
+        else:
+            self.bot_streak.pop(message.channel.id, None)
+            self.bot_streak_logged.pop(message.channel.id, None)
         me, in_server = self.client.user, message.guild is not None
         mentioned = me in message.mentions
         if in_server and not mentioned and not self.listening:
@@ -482,6 +500,8 @@ class DiscordBot(Bot):
                 if not sender["owner"]:
                     text = f"{sender_tag('discord', sender)} {text}"
             chat = DiscordChat(message.channel, f"Discord DM with @{message.author.name}", sender, [])
+        if message.author.bot:
+            self.bot_streak[message.channel.id] = self.bot_streak.get(message.channel.id, 0) + 1
         await self.service.remember_chat(chat)
         await self.service.outbox.put(chat, text, "discord")
 
@@ -491,17 +511,20 @@ class DiscordBot(Bot):
         me = self.client.user
         sender = next((dict(p) for p in people if p["id"] == message.author.id), None) or _person(message.author)
         replied = getattr(getattr(message, "reference", None), "resolved", None)
-        replied_to = getattr(getattr(replied, "author", None), "id", None)
+        replied_author = getattr(replied, "author", None)
+        replied_to = getattr(replied_author, "id", None)
+        others = tuple({u.id: _person(u) for u in (*message.mentions, replied_author)
+                        if u is not None and u.id != me.id}.values())
         said = Said(sender, text, self.clock(), mentions_her=mentioned, replies_to_her=replied_to == me.id,
-                    to_others=any(p.id != me.id for p in message.mentions) or replied_to not in (None, me.id))
+                    to_others=bool(others), others=others)
         heard, lines, spoke = Heard.ADDRESSED, (), None
         if self.listening:
             room = self.rooms.setdefault(message.channel.id, Room(self.listen))
             names = self._names(message)
             lines = room.transcript()
             heard = room.classify(said, names)
-            if heard is Heard.OVERHEARD and self.gate.open(said.at) and await self._chime(ChimeAsk(names, lines, said)):
-                self.gate.record(said.at)
+            if heard is Heard.OVERHEARD and self.decider.open(said.at) and await self._chime(ChimeAsk(names, lines, said)):
+                self.decider.record(said.at)
                 heard = Heard.CHIMING_IN
             room.record(said, heard)
 
@@ -524,11 +547,18 @@ class DiscordBot(Bot):
         return tuple(dict.fromkeys(n for n in names if n))
 
     async def _chime(self, ask):
+        started = time.monotonic()
         try:
-            return bool(await self.judge(ask))
+            p_yes = float(await self.advisor(ask))
         except Exception as error:
-            log.warning(f"discord: the chime-in judge failed, she stays quiet: {error}")
-            return False
+            log.warning(f"discord: the chime-in advisor failed, P(YES) 0: {error}")
+            p_yes = 0.0
+        ms = (time.monotonic() - started) * 1000
+        eagerness = self.decider.eagerness_for(ask.said)
+        join = self.decider.joins(p_yes, ask.said)
+        log.info(f"discord: chime-in advisor {self.listen.chime.advisor}: P(YES) {p_yes:.2g} in {ms:.0f} ms;"
+                 f" decider at eagerness {eagerness:.2f}: {'joins' if join else 'stays quiet'}")
+        return join
 
     async def chat_from_ref(self, ref):
         if self.client is None or not self.status.get("connected"):

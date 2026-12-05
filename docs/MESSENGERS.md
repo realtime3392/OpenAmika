@@ -37,6 +37,12 @@ In a server channel every speaker's message starts with the same tag, `[Discord:
 included, and her context says once which handle is his. In a DM his messages carry no tag and the context
 says the message is his; anyone else's DM is tagged.
 
+**Other companions and bots.** On Discord another companion is a bot account. Put its user id on the
+allow-list and she hears it and can @mention it, like anyone else. A bot that is not on the list is
+ignored silently (no "your id is…" hint), and she never reads her own messages. So that two companions
+cannot answer each other forever, she answers bot accounts at most 3 times in a row in one channel; after
+that she is quiet toward bots there until a person speaks.
+
 ## Listening in a server channel (optional)
 
 Off by default: she answers @mentions only, as above. With `discord.listen.enabled` she takes part the way a
@@ -46,7 +52,7 @@ person in the room would. Each server message from an allow-listed person is one
 |---|---|---|
 | **addressed** | an @mention of her, or a Discord reply to one of her messages (a DM is always this) | yes |
 | **continuing** | one of her names appears (her username, her server nickname, `nicknames`), or the person she last answered goes on within `continue_window_s` of her last message to them and the message @mentions or replies to nobody else | yes |
-| **chiming in** | overheard, but the chime-in judge says yes and the cooldown and the hourly cap allow it | yes |
+| **chiming in** | overheard, but the cooldown and the hourly cap allow it and the advisor's P(YES) reaches her breakpoint | yes |
 | **overheard** | everything else | no |
 
 The rules are checked in that order. A message that @mentions or replies to someone else ends her
@@ -68,7 +74,9 @@ talking with. If they @mention her they are told their id, as before.
     "continue_window_s": 180,
     "context_messages": 8,
     "nicknames": ["Ami"],
-    "chime": { "enabled": false, "judge": "never", "cooldown_s": 900, "per_hour": 2 }
+    "chime": { "enabled": false, "advisor": "never", "cooldown_s": 900, "per_hour": 2,
+               "advisor_url": "", "advisor_timeout_s": 2,
+               "eagerness": 0.5, "eagerness_toward": {} }
   }
 }
 ```
@@ -81,11 +89,66 @@ the messengers service. If the intent is not granted, Discord refuses the connec
 @mentions and DMs only, and `/api/status` shows `live.discord.listen` as `mention-only: …`. A change to
 `listen` restarts the Discord bot.
 
-Chime-in, joining a conversation nobody asked her into, stays off unless `chime.enabled` is set. Even then
-she only joins when `chime.judge` says yes. A judge is `async (ChimeAsk) -> bool` in `core.CHIME_JUDGES`.
-`ChimeAsk` carries her names, the recent overheard lines, and the message. It is shaped so a small model on
-a local OpenAI-compatible server can be the judge later. The only judge today is `never`. The judge is not
-asked during the cooldown or once `per_hour` chimes have happened in the last hour.
+Chime-in, joining a conversation nobody asked her into, stays off unless `chime.enabled` is set. Two parts
+decide it. The **advisor** (named by `chime.advisor`) answers one number, P(YES), the probability she should
+speak, and decides nothing. The **decider** (`ChimeDecider` in `messengers/core.py`) owns every knob. It asks
+the advisor only after the cooldown (`cooldown_s`, seconds since she last chimed in) and when fewer than
+`per_hour` chimes happened in the last hour. Then she joins when P(YES) reaches the **breakpoint** of her
+eagerness for that message. Each decision is logged with the advisor's latency, for example
+`discord: chime-in advisor decide: P(YES) 0.0074 in 59 ms; decider at eagerness 0.50: stays quiet`.
+
+- `never`, the default, always answers 0.
+- `decide` asks a decision server: a model server with a `/decide` route that answers calibrated
+  probabilities (`advisor_url`, ending in `/v1`; the server picks its own model). It posts
+  `{"kind": "noul", "state": …, "question": …}` to `{advisor_url}/decide`. The state is her names, the last
+  six overheard lines with their speakers, and the new message; the question asks whether she should join in
+  now. The answer carries `options` and `probabilities`, and P(YES) is the probability of the option spelled
+  `yes` or `true`, case ignored. A timeout (`advisor_timeout_s`, 2 s by default), an HTTP error or an answer
+  it cannot read is logged and counts as 0, with no retry.
+
+**Eagerness** is how readily she speaks up, from 0 (reserved) to 1 (eager). `chime_breakpoint(eagerness)` in
+`messengers/core.py` turns it into the breakpoint, 1 − eagerness, and she joins when P(YES) is at or above it.
+At 0.5 she joins at even odds. At 0 she never joins. At 1 she joins whenever the advisor answers anything
+above 0, so a failed call (P 0) still keeps her quiet.
+
+| eagerness | breakpoint, the P(YES) she needs | on the 30 labeled cases with GEV-26B, 2 runs |
+|---|---|---|
+| 0 | 1 | never joins |
+| 0.1 (reserved) | 0.9 | joins 8 of 9; no false joins |
+| 0.2 to 0.99, 0.5 the default | 0.8 to 0.01 | joins 9 of 9; no false joins |
+| 1 | 0 | joins 9 of 9 and all 21 quiet cases |
+
+On those cases P(YES) is 0.84 to 0.99 where she should join and at most 0.010 where she should not, the same
+in both runs to within 0.02, at a median of 147 ms a call (216 ms p95). The cases are far apart, so most of
+the range decides the same; a message between the labeled extremes lands in between, and that is where
+eagerness tells.
+`eagerness_toward` changes her eagerness for particular people: a map from a Discord user id or a handle
+(case and a leading `@` ignored) to an offset from −1 to 1. The offsets of the author and of each person the
+message @mentions or replies to are added, each person once, and the sum is clamped to 0 … 1. A yandere who
+watches one friend closely gets `{"123456789012345678": 0.4}`, and a tsundere who plays it cool with the owner
+gets `{"@owner_handle": -0.2}`. Numbers outside their range are clamped when the file is read, and a junk
+entry is dropped.
+
+```json
+"chime": { "enabled": true, "advisor": "decide", "cooldown_s": 900, "per_hour": 2,
+           "advisor_url": "http://127.0.0.1:8610/v1", "advisor_timeout_s": 2,
+           "eagerness": 0.5, "eagerness_toward": { "kiri": 0.4 } }
+```
+
+Earlier versions had a `bolt` advisor, which asked a chat model for YES or NO, and an `advisor_model` field
+for it. Both are gone. While `advisor` is still `bolt`, the service logs one error at each config load that
+names `decide`, keeps the file as written, and leaves chime-in off until the file is fixed: nothing falls
+back to another advisor on its own. A leftover `advisor_model` is ignored. Versions before that gave the
+advisor fields other names (`judge…`). Those keys are not read either, and while any of them is in `chime`
+the same happens: one error at each load naming the new keys, the old keys kept as written, chime-in off.
+
+`scripts/eval_chime_advisor.py` runs the `decide` advisor against the labeled channel situations in
+`tests/fixtures/chime_cases.json`. It prints a confusion matrix at the default eagerness, run-to-run
+agreement and latency. It also prints recall and false-positive rate for each eagerness in `--eagerness`, and
+P(YES) for each case. Run it after changing the state text, the question or the server's model. An advisor is a builder in
+`messengers/advisors.py` `CHIME_ADVISORS`: it takes `AdvisorSettings` (`advisor_url` and `advisor_timeout_s`, never a
+decision knob) and returns `async (ChimeAsk) -> float`, P(YES). Any model that
+answers a probability plugs in the same way, and eagerness keeps its meaning.
 
 ## How a message becomes a turn
 

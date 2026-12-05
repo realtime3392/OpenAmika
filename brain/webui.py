@@ -2965,6 +2965,11 @@ def _cancel_turn_gen(turn_id: str, reason: str) -> bool:
     if entry:
         entry["reason"] = reason
         entry["cancel"].set()
+        if reason == "discard" and entry.get("sid"):
+            # A discarded turn sends no "end". The page that caused the discard knows; a client that did
+            # not cause it does not (a text messenger's self-started line is dropped by any new message)
+            # and would show "typing" until its own timeout. Pages have no handler for this event.
+            socketio.emit("dropped", {"turn_id": turn_id}, to=entry["sid"])
         return True
     return False
 

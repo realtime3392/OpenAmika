@@ -18,9 +18,10 @@ if str(ROOT / "messengers") not in sys.path:
 import core  # noqa: E402
 
 try:
+    import advisors  # noqa: E402
     import service  # noqa: E402
 except ImportError:
-    service = None
+    advisors = service = None
 
 needs_discord = unittest.skipIf(service is None or service.discord is None, "needs the speech python (aiohttp, discord.py)")
 
@@ -34,21 +35,27 @@ OWNER = person(1, "example123", "Sam")
 FRIEND = person(2, "kiri", "Kiri")
 THIRD = person(4, "mo", "Mo")
 STRANGER = person(3, "lurker", "Lurker")
-USERS = {u.id: u for u in (OWNER, FRIEND, THIRD, STRANGER)}
+COMPANION = SimpleNamespace(id=7, name="mira_bot", display_name="Mira", bot=True)
+OTHER_BOT = SimpleNamespace(id=8, name="musicbot", display_name="MusicBot", bot=True)
+USERS = {u.id: u for u in (OWNER, FRIEND, THIRD, STRANGER, COMPANION, OTHER_BOT)}
 GUILD = SimpleNamespace(me=SimpleNamespace(display_name="Amika"))
 SERVER_TAG = re.compile(r"^\[Discord: [^\]]+ \(@[\w.]+\)\] ")
 
 
 class FakeChannel:
     def __init__(self, cid=50, name="general"):
-        self.id, self.name, self.sent = cid, name, []
+        self.id, self.name, self.sent, self.typing_now = cid, name, [], 0
 
     async def send(self, text, allowed_mentions=None):
         self.sent.append(text)
 
     @contextlib.asynccontextmanager
     async def typing(self):
-        yield
+        self.typing_now += 1
+        try:
+            yield
+        finally:
+            self.typing_now -= 1
 
 
 class FakeClient:
@@ -169,6 +176,62 @@ class Addressed(ServerChannel):
 
     async def test_a_reply_to_someone_else_is_not_for_her(self):
         self.assertEqual(await self.say(FRIEND, "haha true", reply_to=SimpleNamespace(author=OWNER)), [])
+
+
+class Dropped(ServerChannel):
+    """The brain discards a turn that is still being written when a newer message arrives, and sends no
+    "end" for it. It says "dropped" instead, so the chat is not left showing "typing"."""
+
+    async def last_chat(self):
+        return service.DiscordChat(self.channel, "Discord #general with @kiri")
+
+    async def test_a_line_she_started_herself_stops_typing_as_soon_as_it_is_dropped(self):
+        await self.outbox.on_event("begin", {"turn_id": "open-1", "proactive": True})
+        await asyncio.sleep(0.01)
+        self.assertEqual(self.channel.typing_now, 1)
+        await self.outbox.on_event("dropped", {"turn_id": "open-1"})
+        await asyncio.sleep(0.01)
+        self.assertEqual(self.channel.typing_now, 0)
+        self.assertNotIn("open-1", self.outbox.turns)
+        self.assertEqual(self.channel.sent, [])
+
+    async def test_a_dropped_reply_frees_her_for_the_next_message(self):
+        message = SimpleNamespace(author=FRIEND, content=f"<@{HER.id}> first", guild=GUILD, channel=self.channel,
+                                  mentions=[HER], reference=None)
+        await self.bot.client.events["on_message"](message)
+        await asyncio.sleep(0.01)
+        [turn_id] = list(self.outbox.turns)
+        await self.outbox.on_event("dropped", {"turn_id": turn_id})
+        await asyncio.sleep(0.01)
+        self.assertEqual(self.outbox.turns, {})
+        self.assertEqual(self.channel.typing_now, 0)
+        self.assertEqual(len(await self.mention(FRIEND, "second", at=2000)), 1)
+
+
+class Companions(ServerChannel):
+    """Another companion is a bot account on her allow list."""
+
+    async def start_bot(self):
+        self.cfg["discord"]["allowed_users"].append(COMPANION.id)
+        await super().start_bot()
+
+    async def test_an_allow_listed_bot_is_heard_and_named_like_anyone_else(self):
+        turns = await self.mention(COMPANION, "hi, I am new here")
+        self.assertEqual([t["text"] for t in turns], ["[Discord: Mira (@mira_bot)] hi, I am new here"])
+        self.assertEqual(self.channel.sent, ["mm"])
+
+    async def test_a_bot_that_is_not_allow_listed_is_ignored_without_a_hint(self):
+        self.assertEqual(await self.mention(OTHER_BOT, "now playing"), [])
+        self.assertEqual(self.channel.sent, [])
+
+    async def test_her_own_messages_are_never_a_turn(self):
+        self.assertEqual(await self.say(HER, "mm"), [])
+
+    async def test_she_stops_answering_bots_after_a_run_until_a_person_speaks(self):
+        answered = [len(await self.mention(COMPANION, f"round {n}", at=1000 + n)) for n in range(5)]
+        self.assertEqual(answered, [1, 1, 1, 0, 0])
+        self.assertEqual(len(await self.mention(FRIEND, "hello both", at=2000)), 1)
+        self.assertEqual(len(await self.mention(COMPANION, "back again", at=2001)), 1)
 
 
 class Continuing(ServerChannel):
@@ -322,56 +385,58 @@ class IntentMissing(ServerChannel):
         self.assertEqual(len(await self.mention(FRIEND, "amika?", at=1001)), 1)
 
 
-async def judge_yes(ask):
-    judge_yes.asks.append(ask)
-    return True
+async def advisor_yes(ask):
+    advisor_yes.asks.append(ask)
+    return 1.0
 
 
-class WithJudge(ServerChannel):
+class WithAdvisor(ServerChannel):
     async def asyncSetUp(self):
-        judge_yes.asks = []
-        patcher = mock.patch.dict(core.CHIME_JUDGES, {"yes": judge_yes})
+        advisor_yes.asks = []
+        patcher = mock.patch.dict(advisors.CHIME_ADVISORS, {"yes": lambda settings: advisor_yes})
         patcher.start()
         self.addCleanup(patcher.stop)
         await super().asyncSetUp()
 
 
-class ChimeOffByDefault(WithJudge):
-    listen = {"enabled": True, "chime": {"judge": "yes"}}
+class ChimeOffByDefault(WithAdvisor):
+    listen = {"enabled": True, "chime": {"advisor": "yes"}}
 
     async def test_she_never_chimes_in_unless_it_is_switched_on(self):
         self.assertEqual(await self.say(FRIEND, "anyone up for pizza", at=1000), [])
-        self.assertEqual(judge_yes.asks, [])
+        self.assertEqual(advisor_yes.asks, [])
 
 
-class ChimeIn(WithJudge):
+class ChimeIn(WithAdvisor):
     listen = {"enabled": True, "continue_window_s": 0,
-              "chime": {"enabled": True, "judge": "yes", "cooldown_s": 600, "per_hour": 2}}
+              "chime": {"enabled": True, "advisor": "yes", "cooldown_s": 600, "per_hour": 2}}
 
-    async def test_a_judge_lets_her_join_within_the_cooldown_and_the_hourly_cap(self):
+    async def test_an_advisor_yes_lets_her_join_within_the_cooldown_and_the_hourly_cap(self):
         await self.say(STRANGER, "hidden", at=900)
         answered = {}
         for at in (1000, 1100, 1700, 2400, 4700):
             answered[at] = len(await self.say(FRIEND, f"pizza at {at}", at=at))
         self.assertEqual(answered, {1000: 1, 1100: 0, 1700: 1, 2400: 0, 4700: 1})
-        self.assertEqual(len(judge_yes.asks), 3)                  # never asked while the gate is shut
-        self.assertEqual(judge_yes.asks[0].said.text, "pizza at 1000")
-        self.assertIn("amika", [n.lower() for n in judge_yes.asks[0].names])
-        seen = [s.text for ask in judge_yes.asks for s in ask.lines]
+        self.assertEqual(len(advisor_yes.asks), 3)                  # not asked while the cooldown or the cap holds her back
+        self.assertEqual(advisor_yes.asks[0].said.text, "pizza at 1000")
+        self.assertIn("amika", [n.lower() for n in advisor_yes.asks[0].names])
+        seen = [s.text for ask in advisor_yes.asks for s in ask.lines]
         self.assertNotIn("hidden", seen)
         self.assertIn("pizza at 1100", seen)
 
 
-class UnknownJudge(ServerChannel):
-    listen = {"enabled": True, "chime": {"enabled": True, "judge": "gpt-somewhere"}}
+class UnknownAdvisor(ServerChannel):
+    listen = {"enabled": True, "chime": {"enabled": True, "advisor": "gpt-somewhere"}}
 
-    async def test_an_unknown_judge_keeps_her_quiet(self):
+    async def test_an_unknown_advisor_keeps_her_quiet(self):
         self.assertEqual(await self.say(FRIEND, "pizza?", at=1000), [])
 
 
 # ───────────────────────────── config ─────────────────────────────
 DEFAULT_LISTEN = {"enabled": False, "continue_window_s": 180.0, "context_messages": 8, "nicknames": [],
-                  "chime": {"enabled": False, "judge": "never", "cooldown_s": 900.0, "per_hour": 2}}
+                  "chime": {"enabled": False, "advisor": "never", "cooldown_s": 900.0, "per_hour": 2,
+                            "advisor_url": "", "advisor_timeout_s": 2.0,
+                            "eagerness": 0.5, "eagerness_toward": {}}}
 
 
 class ListenConfig(unittest.TestCase):

@@ -11,12 +11,15 @@ from __future__ import annotations
 import dataclasses
 import enum
 import json
+import logging
 import os
 import re
 import tempfile
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
+
+log = logging.getLogger("messengers")
 
 ROOT = Path(__file__).resolve().parents[1]
 CONFIG_PATH = ROOT / "config" / "messengers.json"
@@ -60,7 +63,17 @@ def load_config(path: Path = CONFIG_PATH) -> dict:
             if block.get("owner"):             # whose messages are simply "his"; everyone else is named to her
                 cfg[platform]["owner"] = str(block["owner"]).strip()
             if platform == "discord" and isinstance(block.get("listen"), dict):
-                cfg[platform]["listen"] = listen_block(listen_settings(block["listen"]))
+                cfg[platform]["listen"] = stored_listen(block["listen"])
+                retired = retired_chime(block["listen"])
+                if retired:
+                    log.error(f"config: discord.listen.chime has the retired key(s) {', '.join(retired)}. Rename "
+                              f"them to {', '.join(RETIRED_CHIME_KEYS[key] for key in retired)} in {path}. Until "
+                              "then chime-in is off (advisor never).")
+                advisor = retired_advisor(block["listen"])
+                if advisor:
+                    log.error(f"config: discord.listen.chime.advisor is {advisor!r}, which is gone. Set it to "
+                              f"{RETIRED_CHIME_ADVISORS[advisor]!r} in {path} (see docs/MESSENGERS.md). Until then "
+                              "chime-in is off (advisor never).")
     state = raw.get("state")
     if isinstance(state, dict) and isinstance(state.get("last_chat"), dict):
         cfg["state"]["last_chat"] = dict(state["last_chat"])
@@ -120,7 +133,7 @@ def apply_update(cfg: dict, update: dict) -> dict:
             saved = target.get("listen") or listen_block(ListenSettings())
             given = block["listen"]
             chime = {**saved["chime"], **given["chime"]} if isinstance(given.get("chime"), dict) else saved["chime"]
-            target["listen"] = listen_block(listen_settings({**saved, **given, "chime": chime}))
+            target["listen"] = stored_listen({**saved, **given, "chime": chime})
         if not target["token"]:
             target["enabled"] = False      # nothing to connect with
     return out
@@ -139,7 +152,7 @@ def public_view(cfg: dict) -> dict:
         view[platform] = {"enabled": bool(block.get("enabled")), "token_present": bool(block.get("token")),
                           "token_hint": mask_token(block.get("token", "")),
                           "allowed_users": [str(i) for i in block.get("allowed_users") or []]}
-    view["discord"]["listen"] = listen_block(listen_settings((cfg.get("discord") or {}).get("listen")))
+    view["discord"]["listen"] = stored_listen((cfg.get("discord") or {}).get("listen"))
     view["last_chat"] = (cfg.get("state") or {}).get("last_chat")
     return view
 
@@ -267,7 +280,7 @@ class Heard(enum.Enum):
     """What one allow-listed author's server-channel message is to her. Only OVERHEARD goes unanswered."""
     ADDRESSED = "addressed"        # an @mention of her or a Discord reply to one of her messages (a DM too)
     CONTINUING = "continuing"      # her name, or the person she is talking with going on inside the window
-    CHIMING_IN = "chiming_in"      # overheard, but the chime-in judge let her join
+    CHIMING_IN = "chiming_in"      # overheard, but the chime-in decider let her join
     OVERHEARD = "overheard"
 
     @property
@@ -276,11 +289,55 @@ class Heard(enum.Enum):
 
 
 @dataclass(frozen=True)
+class AdvisorSettings:
+    """Where a model advisor such as "decide" asks: a decision server. It carries no decision knob."""
+    url: str = ""
+    timeout_s: float = 2.0
+
+
+@dataclass(frozen=True)
 class ChimeSettings:
+    """discord.listen.chime. The advisor fields say which advisor answers P(YES) and where; every other field
+    is a knob of ChimeDecider."""
     enabled: bool = False
-    judge: str = "never"           # a name in CHIME_JUDGES
+    advisor: str = "never"         # a name in advisors.CHIME_ADVISORS
     cooldown_s: float = 900.0
     per_hour: int = 2
+    advisor_url: str = ""          # a decision server, for a model advisor such as "decide"
+    advisor_timeout_s: float = 2.0
+    eagerness: float = 0.5         # 0 reserved … 1 eager; chime_breakpoint turns it into the P(YES) she needs
+    eagerness_toward: dict = field(default_factory=dict)   # "<user id>" or "<handle>" -> offset, -1 … 1
+
+    @property
+    def advisor_settings(self) -> AdvisorSettings:
+        return AdvisorSettings(self.advisor_url, self.advisor_timeout_s)
+
+
+RETIRED_CHIME_KEYS = {"judge": "advisor", "judge_url": "advisor_url", "judge_model": "advisor_model",
+                      "judge_timeout_s": "advisor_timeout_s"}
+RETIRED_CHIME_ADVISORS = {"bolt": "decide"}
+
+
+def chime_breakpoint(eagerness: float) -> float:
+    """The probability she should speak, P(YES), that she needs before she joins: 1 - eagerness, with eagerness
+    clamped to 0 … 1. 0.5 is even odds. Any advisor that answers P(YES) gets the same breakpoint."""
+    return 1.0 - min(max(eagerness, 0.0), 1.0)
+
+
+def _person_keys(person: dict) -> tuple:
+    return str(person.get("id", "")), str(person.get("handle", "")).casefold()
+
+
+def _eagerness_toward(raw) -> dict:
+    """Keys are a Discord user id or a handle (a leading @ and case dropped); offsets clamped to -1 … 1;
+    junk entries dropped; at most 50."""
+    out = {}
+    for key, value in (raw.items() if isinstance(raw, dict) else ()):
+        key = str(key).strip().lstrip("@").casefold()
+        offset = _bounded(value, None, -1.0, 1.0)
+        if key and offset is not None and len(out) < 50:
+            out[key] = offset
+    return out
 
 
 @dataclass(frozen=True)
@@ -311,20 +368,51 @@ def listen_settings(raw) -> ListenSettings:
     names = raw.get("nicknames")
     names = names if isinstance(names, (list, tuple)) else re.split(r"[,，;；\n]+", str(names or ""))
     nicknames = tuple(dict.fromkeys(n for n in (" ".join(str(x).split()) for x in names) if n))[:20]
+    advisor = str(chime.get("advisor") or base_chime.advisor).strip()
+    if retired_chime(raw) or advisor in RETIRED_CHIME_ADVISORS:
+        advisor = "never"
     return ListenSettings(
         enabled=bool(raw.get("enabled")),
         continue_window_s=_bounded(raw.get("continue_window_s"), base.continue_window_s, 0, 3600),
         context_messages=_bounded(raw.get("context_messages"), base.context_messages, 0, 50, int),
         nicknames=nicknames,
         chime=ChimeSettings(enabled=bool(chime.get("enabled")),
-                            judge=str(chime.get("judge") or base_chime.judge).strip(),
+                            advisor=advisor,
                             cooldown_s=_bounded(chime.get("cooldown_s"), base_chime.cooldown_s, 0, 86400),
-                            per_hour=_bounded(chime.get("per_hour"), base_chime.per_hour, 0, 60, int)))
+                            per_hour=_bounded(chime.get("per_hour"), base_chime.per_hour, 0, 60, int),
+                            advisor_url=str(chime.get("advisor_url") or "").strip().rstrip("/"),
+                            advisor_timeout_s=_bounded(chime.get("advisor_timeout_s"), base_chime.advisor_timeout_s,
+                                                       0.1, 30),
+                            eagerness=_bounded(chime.get("eagerness"), base_chime.eagerness, 0.0, 1.0),
+                            eagerness_toward=_eagerness_toward(chime.get("eagerness_toward"))))
 
 
 def listen_block(settings: ListenSettings) -> dict:
     block = dataclasses.asdict(settings)
     block["nicknames"] = list(settings.nicknames)
+    return block
+
+
+def retired_chime(raw) -> dict:
+    """The retired keys of discord.listen.chime that are present, with their values as written."""
+    chime = raw.get("chime") if isinstance(raw, dict) else None
+    return {key: chime[key] for key in RETIRED_CHIME_KEYS if key in chime} if isinstance(chime, dict) else {}
+
+
+def retired_advisor(raw) -> str:
+    """discord.listen.chime.advisor when it names an advisor that is gone, else ""."""
+    chime = raw.get("chime") if isinstance(raw, dict) else None
+    advisor = str(chime.get("advisor") or "").strip() if isinstance(chime, dict) else ""
+    return advisor if advisor in RETIRED_CHIME_ADVISORS else ""
+
+
+def stored_listen(raw) -> dict:
+    """discord.listen as the service keeps and saves it. Retired chime keys and a retired advisor name are kept
+    as written, so a save never drops them, and listen_settings turns chime-in off while any is present."""
+    block = listen_block(listen_settings(raw))
+    block["chime"].update(retired_chime(raw))
+    if retired_advisor(raw):
+        block["chime"]["advisor"] = retired_advisor(raw)
     return block
 
 
@@ -337,6 +425,7 @@ class Said:
     mentions_her: bool = False
     replies_to_her: bool = False
     to_others: bool = False        # it @mentions, or replies to, someone other than her
+    others: tuple = ()             # those people, {id, handle, name}, as far as Discord says who they are
 
 
 @dataclass(frozen=True)
@@ -389,8 +478,10 @@ class Room:
         return tuple(self.lines)
 
 
-class ChimeGate:
-    """How often she may join a conversation nobody asked her into: a cooldown and a cap per rolling hour."""
+class ChimeDecider:
+    """Whether she joins a conversation nobody asked her into. Pacing: a cooldown and a cap per rolling hour,
+    checked before the advisor is asked. Then the advisor's P(YES) against the breakpoint of her eagerness
+    for that message."""
 
     def __init__(self, settings: ChimeSettings):
         self.settings = settings
@@ -406,25 +497,32 @@ class ChimeGate:
     def record(self, now: float) -> None:
         self.times.append(now)
 
+    def eagerness_for(self, said: Said) -> float:
+        """The base eagerness plus the offset of the author and of each person the message @mentions or replies
+        to, each person counted once, clamped to 0 … 1."""
+        toward, offset = self.settings.eagerness_toward, 0.0
+        for person in dict.fromkeys(_person_keys(p) for p in (said.author, *said.others)):
+            offset += next((toward[k] for k in person if k in toward), 0.0)
+        return min(max(self.settings.eagerness + offset, 0.0), 1.0)
+
+    def joins(self, p_yes: float, said: Said) -> bool:
+        """P(YES) at or above the breakpoint. Eagerness 0 never joins and a P(YES) of 0 (an advisor that could
+        not answer) never does either, whatever her eagerness."""
+        eagerness = self.eagerness_for(said)
+        return eagerness > 0 and p_yes > 0 and p_yes >= chime_breakpoint(eagerness)
+
 
 @dataclass(frozen=True)
 class ChimeAsk:
-    """What a chime-in judge sees: her names, the lines before, and the overheard message she might answer.
-    A judge is `async (ChimeAsk) -> bool`, so a small model on a local OpenAI-compatible server can be one."""
+    """What a chime-in advisor (advisors.py) sees: her names, the lines before, and the overheard message. It
+    answers P(YES), how likely it is she should join; ChimeDecider decides."""
     names: tuple
     lines: tuple
     said: Said
 
 
-async def never_chime(ask: ChimeAsk) -> bool:
-    return False
-
-
-CHIME_JUDGES = {"never": never_chime}
-
-
 # ───────────────────────────── brain events ─────────────────────────────
-TERMINAL_EVENTS = ("end", "error")
+TERMINAL_EVENTS = ("end", "error", "dropped")     # dropped: the brain discarded the turn unfinished
 
 
 def replies_from(event: str, data: dict) -> list:
