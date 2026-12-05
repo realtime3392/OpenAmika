@@ -16,6 +16,7 @@ Pure Python, no third-party imports. Keep it importable from both folders.
 """
 from __future__ import annotations
 
+import difflib
 import json
 import re
 import sys
@@ -249,6 +250,30 @@ def _norm_for_match(s: str) -> str:
                    if not unicodedata.category(ch).startswith(("P", "S", "Z")))
 
 
+# The deep instruction asks for her speech "and your thoughts and actions"; a model sometimes lays that out as quoted
+# sections headed by their own label: [register_emotion]"thought" "..." [register_emotion]"speech" "..." (Gemma 4,
+# 2026-11-10, 6 of 95 turns). A segment that is nothing but such a label is not speech, and the thought or action
+# section after it goes to her thought.
+_SECTION_LABEL_WORDS = {
+    "speech": ("speech", "say", "says", "dialogue", "spoken", "reply", "说的话", "说话", "台词", "对白", "回复"),
+    "thought": ("thought", "thoughts", "think", "thinking", "inner thought", "inner speech", "inner monologue",
+                "心想", "我心想", "想法", "内心", "心理", "内心独白", "思考"),
+    "action": ("action", "actions", "stage direction", "stage directions", "narration", "动作", "旁白", "神态", "表情"),
+}
+SECTION_LABELS = {_norm_for_match(w): kind for kind, words in _SECTION_LABEL_WORDS.items() for w in words}
+
+
+def section_label(text: str) -> Optional[str]:
+    """"speech" / "thought" / "action" when `text` is only a section label ("thought", "动作：", "Speech"), else None."""
+    return SECTION_LABELS.get(_norm_for_match(text or ""))
+
+
+def could_be_section_label(text: str) -> bool:
+    """While a segment streams in: True as long as what has arrived could still turn out to be a section label."""
+    n = _norm_for_match(text or "")
+    return any(label.startswith(n) for label in SECTION_LABELS)
+
+
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uff66-\uff9f]")
 _LEAD_PUNCT = " \t,，.。…、;；:：!！?？-—–"
 # Blurt strip (owner request 2026-10-05): the deep often repeats only the first sentence or the first
@@ -339,8 +364,15 @@ def _is_lead_in(letters: str) -> bool:
 
 
 def strip_echo_tail(rest: str) -> str:
-    """What follows a stripped echo: its closing quote/bracket and punctuation go with it."""
-    return (rest or "").lstrip(_ECHO_TAIL)
+    """What follows a stripped echo: its closing quote/bracket and punctuation go with it. A quote that opens the
+    next phrase stays (" 'Sam' and 'sample'?" keeps its first quote mark)."""
+    s = rest or ""
+    i = 0
+    while i < len(s) and s[i] in _ECHO_TAIL:
+        if s[i] in "'\"‘“「『" and i + 1 < len(s) and s[i + 1].isalnum() and (i == 0 or s[i - 1].isspace()):
+            break
+        i += 1
+    return s[i:]
 
 
 def _run_counts(blurt: str, bu: list, start: int, run: int) -> bool:
@@ -431,13 +463,72 @@ def match_blurt_prefix(text: str, blurt: Optional[str]) -> tuple:
 def dedupe_blurt(text: str, blurt: Optional[str]) -> str:
     """The deep often repeats the surface's blurted opener (the whole line, its first sentence, its first
     words, a later clause of it, or any of those behind a short lead-in); drop that. A first segment that is
-    nothing but such a repeat becomes empty."""
+    nothing but such a repeat becomes empty. Opening sentences that reword the blurt (near_copy_cut) go too."""
     state, cut, matched, full, threshold, start = _blurt_alignment(text, blurt)
+    near, near_cut = near_copy_cut(text, blurt)
+    if near == "strip" and (state != "strip" or near_cut > cut):
+        return strip_echo_tail(text[near_cut:])
     if state == "strip":
         return strip_echo_tail(text[cut:])
     if state == "pending" and matched >= threshold and _run_counts(blurt or "", _match_units(blurt or ""), start, matched):
         return ""
     return text
+
+
+# One rule for "she is saying again what she just said" (2026-11-10): the deep may reword the blurt instead of
+# echoing it ("a post-op version of you" came back as "a post-post-op version of you"), and a turn she starts
+# herself may re-post one of her last replies. scripts/scan_repeats.py lists every turn of her history that
+# this threshold changes.
+REPEAT_SIMILARITY = 0.75
+_SENTENCE_END_RE = re.compile(r"[.!?。！？…]+")
+
+
+def similarity(a: str, b: str) -> float:
+    """difflib's ratio over the letters and digits of both texts (case, punctuation and spaces ignored)."""
+    a, b = _norm_for_match(a), _norm_for_match(b)
+    return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio() if a and b else 0.0
+
+
+def near_copy_cut(text: str, said: Optional[str], final: bool = True) -> tuple:
+    """("strip", cut) when the opening sentences text[:cut] are a reworded copy of `said`, ("no", 0) when they
+    are not, ("pending", 0) while a stream (final=False) is still short enough to become one."""
+    text = text or ""
+    # an opening longer than this cannot reach the threshold (ratio <= 2n / (m + n)), so a stream is decided
+    longest = len(_norm_for_match(said)) * (2 / REPEAT_SIMILARITY - 1)
+    if not longest:
+        return ("no", 0)
+    ends = [m.end() for m in _SENTENCE_END_RE.finditer(text)] + ([len(text)] if final else [])
+    best, cut = REPEAT_SIMILARITY, 0
+    for end in ends:
+        if len(_norm_for_match(text[:end])) > longest:
+            break
+        score = similarity(text[:end], said)
+        if score >= best:
+            best, cut = score, end
+    if not final and len(_norm_for_match(text)) <= longest:
+        return ("pending", 0)
+    return ("strip", cut) if cut else ("no", 0)
+
+
+def unrepeated(raw: str, said: List[str]) -> tuple:
+    """A turn she starts herself, against what she said in her last few turns (newest first): (the line it
+    repeats or None, what is left to say). Nothing is left when its speech as a whole is a copy of one of them;
+    otherwise opening sentences that copy one are dropped the way a blurt echo is. Only a whole-sentence copy
+    counts: her catchphrase opening a reply, or "Good night to you too." after "Good night.", stays."""
+    deep = extract_deep(raw)
+    speech = deep["speech"]
+    first = deep["segments"][0]["text"] if deep["segments"] else ""
+    for line in said:
+        if similarity(speech, line) >= REPEAT_SIMILARITY:
+            return line, ""
+    best = (None, speech)
+    for line in said:
+        if near_copy_cut(first, line)[0] != "strip":
+            continue
+        rest = extract_deep(raw, line)["speech"]
+        if len(rest) < len(best[1]):
+            best = (line, rest)
+    return best
 
 
 def _line_prefix_is_clear(masked: str, line_start: int, i: int) -> bool:
@@ -449,7 +540,56 @@ def _line_prefix_is_clear(masked: str, line_start: int, i: int) -> bool:
     return bool(_PUNCT_ONLY_RE.match(prefix))
 
 
+# A deep reply may come back as one JSON object of sections ({"thought": "...", "action": "...", "speech":
+# "[tag]\"...\""}, Gemma 4, 2026-11-10). Read that way, its JSON skeleton became her thought, and her history then
+# showed her a JSON thought to copy. It is rewritten into the contract shape before anything reads it.
+_JSON_SECTION_KEYS = {_norm_for_match(k): kind for kind, keys in (
+    ("speech", ("speech", "dialogue", "say", "reply", "说的话", "台词", "对白")),
+    ("thought", ("thought", "thoughts", "inner_thought", "inner speech", "心想", "想法", "内心")),
+    ("action", ("action", "actions", "stage_direction", "动作", "神态")),
+) for k in keys}
+_FENCE_RE = re.compile(r"^```[A-Za-z]*\s*|\s*```$")
+_SPOKEN_TAG_RE = re.compile(r"\[[^\]\n]+\]\s*[\"“]")
+
+
+def looks_like_json_reply(raw: str) -> bool:
+    """While streaming: the reply opens like a JSON object (or a fenced block), so wait for all of it."""
+    head = (raw or "").lstrip()
+    return head.startswith("{") or head.startswith("```")
+
+
+def normalize_deep_raw(raw: str) -> str:
+    """A JSON-object reply of speech / thought / action sections as `[tag]"speech"` + 我心想：thought; anything else
+    unchanged."""
+    body = _FENCE_RE.sub("", (raw or "").strip())
+    if not body.startswith("{"):
+        return raw
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return raw
+    if not isinstance(data, dict):
+        return raw
+    parts = {"speech": [], "thought": [], "action": []}
+    for key, value in data.items():
+        kind = _JSON_SECTION_KEYS.get(_norm_for_match(str(key)))
+        if kind and isinstance(value, str) and value.strip():
+            parts[kind].append(value.strip())
+    if not any(parts.values()):
+        return raw
+    speech = "\n".join(parts["speech"])
+    if speech and not _SPOKEN_TAG_RE.search(speech):
+        speech = f'[{DEFAULT_EMOTION}]"{speech}"'
+    thought = "".join(parts["thought"] + parts["action"])
+    return speech + (("\n\n" if speech else "") + "我心想：" + thought if thought else "")
+
+
 def extract_deep(raw: str, blurt: Optional[str] = None) -> dict:
+    """extract_deep_contract over the reply in contract shape (normalize_deep_raw)."""
+    return extract_deep_contract(normalize_deep_raw(raw), blurt)
+
+
+def extract_deep_contract(raw: str, blurt: Optional[str] = None) -> dict:
     """Non-streaming extraction (brain side). Returns
     {segments: [{text, tone}], speech, thought, needs_help, wants_continue}.
 
@@ -523,16 +663,27 @@ def extract_deep(raw: str, blurt: Optional[str] = None) -> dict:
     masked = "".join(mask)
     found.sort(key=lambda x: x["start"])
     segments = []
+    moved = []          # thought / action sections the model quoted under their own label
+    section = None
     for k, f in enumerate(found):
         text = f["text"]
-        if k == 0 and blurt:
-            text = dedupe_blurt(text, blurt)
+        label = section_label(text)
+        if label:
+            section = label
+            continue
+        if section in ("thought", "action"):
+            section = None
+            moved.append(strip_sfx(text).strip())
+            continue
+        section = None
+        if blurt:
+            text = dedupe_blurt(text, blurt)   # a later segment may open with the blurt too (after a thought)
         if text:
             segments.append({"text": text, "tone": f["tone"]})
     speech = " ".join(strip_sfx(s["text"]).strip() for s in segments).strip()
     speech = " ".join(speech.split())
     after = masked[think_m.end():] if think_m else masked
-    thought_lines = []
+    thought_lines = [m for m in moved if m]
     for ln in after.splitlines():
         ln = SAY_RE.sub("", ln)
         ln = TAG_RE.sub("", ln)

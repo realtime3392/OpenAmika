@@ -54,8 +54,13 @@ from po_contract import (
     _LEAD_PUNCT,
     strip_echo_tail,
     _norm_for_match,
+    could_be_section_label,
     dedupe_blurt,
+    looks_like_json_reply,
+    normalize_deep_raw,
+    section_label,
     match_blurt_prefix,
+    near_copy_cut,
     resolve_emotion,
     sanitize_speech,
 )
@@ -265,8 +270,11 @@ class _BlurtGate:
             return s
         self._acc += s
         state, cut, matched, full, threshold = match_blurt_prefix(self._acc, self._blurt)
-        if state == "pending":
-            return ""                         # 还在和 blurt 逐字对上，继续憋
+        near, near_cut = near_copy_cut(self._acc, self._blurt, final=False)
+        if state == "pending" or near == "pending":
+            return ""                         # 还在和 blurt 逐字对上（或还可能是改写后的重复），继续憋
+        if near == "strip" and (state != "strip" or near_cut > cut):
+            state, cut = "strip", near_cut
         if state == "strip":
             rest = strip_echo_tail(self._acc[cut:])   # the echo's closing quote and punctuation go with it
             if not rest:
@@ -441,7 +449,7 @@ class _Segment:
     """extract_deep 的一个 found 条目（按原文起点排序后就是 segments 的顺序）。"""
 
     __slots__ = ("start", "kind", "tone", "closed", "body_start", "body_end", "fed", "text",
-                 "done", "started", "san", "gate", "sfx", "emitted_text", "spoken")
+                 "done", "started", "san", "gate", "sfx", "emitted_text", "spoken", "mute", "held", "holding")
 
     def __init__(self, start: int, kind: str, tone: str):
         self.start = start
@@ -459,6 +467,9 @@ class _Segment:
         self.sfx = SfxScanner()
         self.emitted_text = False
         self.spoken: List[str] = []       # 过了 blurt 去重、进声效扫描器之前的文字（= 契约 segment text）
+        self.mute = False                 # a thought / action section after its own label: never spoken
+        self.held = ""                    # the opening, held while it could still be a section label
+        self.holding = True
 
 
 class DeepSpeechExtractor:
@@ -488,6 +499,8 @@ class DeepSpeechExtractor:
         self._segments: List[_Segment] = []
         self._blurt: Optional[str] = None
         self._first_claimed = False
+        self._mute_next = False
+        self._json: Optional[bool] = None   # the reply opened like a JSON object: held whole, then read as contract
         self._last_emotion_key: Optional[str] = None
         self._finished = False
 
@@ -516,6 +529,11 @@ class DeepSpeechExtractor:
     def feed(self, chunk: str) -> Parts:
         if not chunk or self._finished:
             return []
+        if self._json is None and self._raw.lstrip() == "" and chunk.strip():
+            self._json = looks_like_json_reply(chunk)
+        if self._json:
+            self._raw += chunk
+            return []
         self._raw += chunk
         self._m.extend(chunk)
         try:
@@ -528,6 +546,14 @@ class DeepSpeechExtractor:
         """流结束。没闭合的引号段按现状封口，段末补 \\n；还没判定的候选按全文判定。"""
         if self._finished:
             return []
+        if self._json:
+            inner = DeepSpeechExtractor()
+            inner.set_blurt(self._blurt)
+            text = normalize_deep_raw(self._raw)
+            out = inner.feed(text) + inner.flush()
+            self._segments, self._last_emotion_key = inner._segments, inner._last_emotion_key
+            self._finished = True
+            return out
         try:
             self._advance(final=True)
             out = self._emit(final=True)
@@ -704,10 +730,10 @@ class DeepSpeechExtractor:
                 break
             if not seg.started:
                 seg.started = True
-                if not self._first_claimed:
-                    self._first_claimed = True
-                    if self._blurt:
-                        seg.gate = _BlurtGate(self._blurt)
+                self._first_claimed = True
+                seg.mute, self._mute_next = self._mute_next, False
+                if self._blurt:
+                    seg.gate = _BlurtGate(self._blurt)
                 self._last_emotion_key = seg.tone
             if seg.kind == "tagged":
                 end = seg.body_end
@@ -723,6 +749,16 @@ class DeepSpeechExtractor:
         return out
 
     def _say(self, seg: _Segment, text: str, out: Parts) -> None:
+        if seg.mute or not text:
+            return
+        if seg.holding:
+            seg.held += text
+            if could_be_section_label(seg.held):
+                return
+            text, seg.held, seg.holding = seg.held, "", False
+        self._pass(seg, text, out)
+
+    def _pass(self, seg: _Segment, text: str, out: Parts) -> None:
         if seg.gate is not None:
             text = seg.gate.feed(text)
         if text:
@@ -730,7 +766,14 @@ class DeepSpeechExtractor:
             self._emit_sfx(seg, seg.sfx.feed(text), out)
 
     def _close_segment(self, seg: _Segment, out: Parts) -> None:
-        if seg.gate is not None:
+        if seg.held:
+            label = section_label(seg.held)
+            if label:
+                self._mute_next = label in ("thought", "action")
+            else:
+                self._pass(seg, seg.held, out)
+            seg.held, seg.holding = "", False
+        if seg.gate is not None and not seg.mute:
             rest = seg.gate.flush()
             if rest:
                 seg.spoken.append(rest)

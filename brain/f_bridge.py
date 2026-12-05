@@ -976,6 +976,7 @@ def install(g):
             surface=t.get('surface_reply','')
             deep=g['_parsed_deep'](t.get('deep_raw',''))[0]
             if surface and deep:deep=po_contract.dedupe_blurt(deep,surface)
+            if t.get('said_before') and deep:deep=po_contract.dedupe_blurt(deep,t['said_before'])
             speech='\n'.join(x for x in [surface,deep] if x)
             if not speech.strip():return
             event={'id':'live-'+tid,'time':t['ts'],'user':'' if open_cue else t['f_user_text'],'assistant':speech,'source_kind':'conversation','cue':open_cue}

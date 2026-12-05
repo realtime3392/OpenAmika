@@ -930,7 +930,7 @@ def _turn_deep(t: dict) -> dict:
     raw = t.get("deep_raw", "")
     if not raw:
         return {"speech": "", "thought": "", "segments": [], "needs_help": False, "wants_continue": False}
-    return parse_response(raw, blurt=t.get("surface_reply") or None)[0]
+    return parse_response(raw, blurt=t.get("surface_reply") or t.get("said_before") or None)[0]
 
 
 def _deep_needs_help(deep_raw: str) -> bool:
@@ -952,6 +952,25 @@ def _history_speech(t: dict) -> str:
     if speech and speech != sr:
         parts.append(speech)
     return _spoken_text(" ".join(parts))
+
+
+REPEAT_LOOKBACK = 3
+
+
+def _unrepeated(turn_id: str, deep_raw: str) -> tuple:
+    """A turn she starts herself, checked against her last REPEAT_LOOKBACK turns that said something
+    (po_contract.unrepeated): (the line it repeats or None, what is left to say)."""
+    said = []
+    with _hist_lock:
+        ids = [t.get("turn_id") for t in CONVERSATION_HISTORY]
+        before = CONVERSATION_HISTORY[:ids.index(turn_id)] if turn_id in ids else list(CONVERSATION_HISTORY)
+        for t in reversed(before):
+            speech = _history_speech(t)
+            if speech:
+                said.append(speech)
+            if len(said) == REPEAT_LOOKBACK:
+                break
+    return po_contract.unrepeated(deep_raw, said)
 
 
 def _history_time_notes(turns: list) -> tuple:
@@ -2832,6 +2851,9 @@ _voice_pending: dict = {}
 IDLE_MAX_UNANSWERED_OPENS = 2
 _last_activity_ts = _time.monotonic()
 _idle_fired = False            # 本段静默是否已触发过（避免反复触发）
+# A turn she started herself was dropped as a repeat: she stays quiet until he writes again, or the silence
+# watch asks the reflection again every thirty seconds and gets the same line back (2026-11-10).
+_idle_held = False
 _idle_state_lock = threading.Lock()
 # 这句以她自己的口吻写，贴合思考层「她现在来找你」那一段的第一人称语气。
 IDLE_DEEP_REQUEST = (
@@ -2893,7 +2915,7 @@ def _idle_check_and_arm() -> bool:
     条件：有活跃客户端、当前没有生成在跑、她的声音已经停了、静默已超阈值、本段还没触发过。"""
     global _idle_fired
     interval = _idle_interval()
-    if interval is None or not _LAST_SID:
+    if interval is None or not _LAST_SID or _idle_held:
         return False
     with _ws_active_lock:
         if _ws_active:                  # 她正在说 / 正在生成，不算静默
@@ -3184,10 +3206,29 @@ def _ws_run_generation(sid: str, turn_id: str, text: str,
             if cancel.is_set():
                 return False
             deep_full += chunk
-            _emit("deep_chunk", {"text": chunk})
+            if not open_cue:              # her voice speaks what arrives, so a line she starts waits for the repeat check
+                _emit("deep_chunk", {"text": chunk})
         if cancel.is_set():
             return False
+        if open_cue:
+            said, rest = _unrepeated(turn_id, deep_full)
+            if said is not None:
+                print(f"[Hane] speaking first: turn {turn_id} repeats what she said in her last turns: "
+                      + (f"posting only the new part ({len(rest)} chars)" if rest else "not posted"))
+                if not rest:
+                    global _idle_held
+                    _idle_held = True
+                    entry["repeat"] = True
+                    return False
+                blurt = said
+                with _hist_lock:
+                    t = _find_turn(turn_id)
+                    if t is not None:
+                        t["said_before"] = said
         deep = parse_response(deep_full, blurt=blurt)[0]
+        if open_cue:
+            _emit("deep_chunk", {"text": deep_full if blurt is None else
+                                 "".join(f'[{s["tone"]}]"{s["text"]}"\n' for s in deep["segments"])})
         entry["deep_parsed"] = deep   # 给说完之后的书记员（_tools_after_turn）看她说出口的话
         _emit("deep_done", {
             "speech": deep["speech"],
@@ -3233,6 +3274,8 @@ def _ws_run_generation(sid: str, turn_id: str, text: str,
             deep_parts = build_messages("", reply_lang=reply_lang, reply_lang_reason=reply_lang_reason)
             if not _run_deep(deep_parts, None, "开口轮深层【想想】"):
                 _handle_cancel()
+                if entry.get("repeat"):
+                    _emit("end")
                 return
             f_mark_complete(turn_id)
             _emit("end")
@@ -3397,6 +3440,8 @@ def _start_message_gen(sid: str, text: str, my_partial: str,
 
     turn_id 若由客户端提供则复用作为内部 id；未提供时后端生成一个 UUID。
     """
+    global _idle_held
+    _idle_held = False      # he wrote: she may speak first again after the next silence
     if my_partial:
         _handle_first_interrupt_if_needed()
         user_field = INTERRUPT_MARKER + f'When I was saying "{my_partial}", they cut in: "{text}"'
