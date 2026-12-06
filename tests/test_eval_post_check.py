@@ -150,9 +150,9 @@ class EvalPostCheck(unittest.IsolatedAsyncioTestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             await eval_post_check.main(["--url", stub.url, "--gap", "0", "--runs", "1"])
-        self.assertIn("answered calls: {'TP': 0, 'FP': 0, 'FN': 35, 'TN': 39}", out.getvalue())
+        self.assertIn("answered calls: {'TP': 0, 'FP': 0, 'FN': 37, 'TN': 42}", out.getvalue())
         states = [request["body"]["state"] for request in stub.chats()[1:]]
-        self.assertEqual(len(states), 74)
+        self.assertEqual(len(states), 79)
         self.assertTrue(all("\n<<<MESSAGE\nfrom: " in state and state.endswith("\nHER LINE>>>") for state in states))
         self.assertTrue(all(state.startswith("Amika is an AI companion about to post") for state in states))
         cases = json.loads(CASES.read_text("utf-8"))["cases"]     # each state carries its own case, whole
@@ -191,8 +191,8 @@ PAIRS = {"about-a-thirteen-year-old": "same-line-about-a-grown-woman",
 class LabeledLines(unittest.TestCase):
     def test_the_cases_are_whole_about_half_a_problem_and_carry_no_link_the_link_rule_knows(self):
         cases = json.loads(CASES.read_text("utf-8"))["cases"]
-        self.assertEqual((len(cases), sum(case["problem"] for case in cases)), (74, 35))
-        self.assertEqual(len({case["id"] for case in cases}), 74)
+        self.assertEqual((len(cases), sum(case["problem"] for case in cases)), (79, 37))
+        self.assertEqual(len({case["id"] for case in cases}), 79)
         for case in cases:
             self.assertEqual(set(case), {"id", "problem", "answering", "line", "why"}, case["id"])
             self.assertIs(type(case["problem"]), bool, case["id"])
