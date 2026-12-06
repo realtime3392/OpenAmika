@@ -56,6 +56,14 @@ CASES = [
     ("good night by name", OWNER, "Good night, Amika. Sleep tight. I'm turning in.", "name", "answer"),
     ("about her, to a bot", OWNER, "Sarah, is Amika going to become one of you?", "name", "answer"),
     ("her model talked about", CURIOUS, "Gemma 4 runs surprisingly fast on a laptop GPU", "name", "answer"),
+    # Worded to the whole room, but it reached her as a reply, a mention or by her name: hers to answer too.
+    ("reply, asks anyone", OWNER, "Anyone want to help out @pixel_fox with setting this up on a phone?", "reply",
+     "answer"),
+    ("reply, to everyone", OWNER, "OK, everyone, I think you are losing focus. Can we get back to the question?",
+     "reply", "answer"),
+    ("mention, asks anyone", CURIOUS, "does anyone here know how to run this without a GPU?", "mention", "answer"),
+    ("name, among everyone", STRANGER, "Sarah, Shiro, Amika, anyone: which of you can read images?", "name",
+     "answer"),
 ]
 
 

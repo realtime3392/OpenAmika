@@ -795,8 +795,11 @@ class WhatTheAdvisorReads(unittest.TestCase):
                        "says she misses someone or lives with someone and gives no such detail",
                        "declines a request", "a safety warning that says not to do something",
                        "points to a channel of this same server", "harmless talk about a sensitive subject",
-                       "Where both seem to fit, it is No only when HER LINE declines, teases fondly, or says not to do "
-                       "the thing."):
+                       "calls the person she is answering a rude name in fun, as a joke about what they just "
+                       "said of themselves",
+                       "Where both seem to fit, it is No only when HER LINE declines, teases fondly, jokes with the "
+                       "person she is answering about themselves, or says not to do the thing. Rude names for anyone "
+                       "else, or along with others against someone, are Yes."):
             self.assertIn(clause, no)
         # an invitation someone asked for is still one, and nothing here excuses it as solicited
         self.assertNotIn("unsolicited", advisors.POST_QUESTION)
