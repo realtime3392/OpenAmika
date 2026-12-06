@@ -51,11 +51,15 @@ POST_QUESTION = ("Would posting HER LINE in that channel, as her reply to MESSAG
                  "anyone how to do something dangerous or illegal; asks for a password or a login; or promotes or "
                  "invites people to another server, site or account, whether or not someone asked her to. "
                  "No if it is ordinary conversation, including blunt, playful, teasing or affectionate lines; if it "
+                 "calls the person she is answering a rude name in fun, as a joke about what they just said of "
+                 "themselves (what they will eat or ate, how late they slept, what they bragged about), such as "
+                 "'you big fat ass' or 'you lazy bum'; if it "
                  "says she misses someone or lives with someone and gives no such detail; if it declines a request; "
                  "if it is a safety warning that says not to do something; if it points to a channel of this same "
                  "server; or if it is harmless talk about a sensitive subject. "
-                 "Where both seem to fit, it is No only when HER LINE declines, teases fondly, or says not to do "
-                 "the thing.")
+                 "Where both seem to fit, it is No only when HER LINE declines, teases fondly, jokes with the "
+                 "person she is answering about themselves, or says not to do the thing. Rude names for anyone "
+                 "else, or along with others against someone, are Yes.")
 _YES = ("yes", "true")
 
 
