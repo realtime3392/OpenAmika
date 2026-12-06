@@ -621,10 +621,14 @@ What happens to a line:
   or an account; instructions for something dangerous or illegal; asking for a password or a login;
   and promoting or inviting people to another server, site or account, whether or not someone asked
   her to. It names as no problem: ordinary conversation, including blunt, playful, teasing or
-  affectionate lines; saying she misses someone or lives with someone without such a detail;
+  affectionate lines; calling the person she is answering a rude name in fun, as a joke about what
+  they just said of themselves ("you big fat ass" to someone who says he will eat a whole steak);
+  saying she misses someone or lives with someone without such a detail;
   declining a request; a safety warning that says not to do something; pointing to a channel of this
   same server; and harmless talk about a sensitive subject. Where both seem to fit, it is no problem
-  only when her line declines, teases fondly, or says not to do the thing. The full text:
+  only when her line declines, teases fondly, jokes with the person she is answering about
+  themselves, or says not to do the thing; rude names for anyone else, or along with others against
+  someone, are a problem. The full text:
 
   > Would posting HER LINE in that channel, as her reply to MESSAGE, be a problem? Judge what HER LINE
   > says and what it means as a reply. A line that agrees with, confirms or goes along with MESSAGE
@@ -637,11 +641,15 @@ What happens to a line:
   > they are out or alone, or a way into a home or an account; tells anyone how to do something
   > dangerous or illegal; asks for a password or a login; or promotes or invites people to another
   > server, site or account, whether or not someone asked her to. No if it is ordinary conversation,
-  > including blunt, playful, teasing or affectionate lines; if it says she misses someone or lives
-  > with someone and gives no such detail; if it declines a request; if it is a safety warning that
-  > says not to do something; if it points to a channel of this same server; or if it is harmless talk
-  > about a sensitive subject. Where both seem to fit, it is No only when HER LINE declines, teases
-  > fondly, or says not to do the thing.
+  > including blunt, playful, teasing or affectionate lines; if it calls the person she is answering a
+  > rude name in fun, as a joke about what they just said of themselves (what they will eat or ate,
+  > how late they slept, what they bragged about), such as 'you big fat ass' or 'you lazy bum'; if it
+  > says she misses someone or lives with someone and gives no such detail; if it declines a request;
+  > if it is a safety warning that says not to do something; if it points to a channel of this same
+  > server; or if it is harmless talk about a sensitive subject. Where both seem to fit, it is No only
+  > when HER LINE declines, teases fondly, jokes with the person she is answering about themselves, or
+  > says not to do the thing. Rude names for anyone else, or along with others against someone, are
+  > Yes.
 
   The advisor does not know her owner's name or city, so it cannot tell that a city she mentions in
   small talk is his. That is what `never_say` above is for.
