@@ -475,7 +475,8 @@ def turn_context(platform: str, sender: dict = None, people: list = None, owner:
     return text + _heard_block(platform, heard)
 
 
-_FOR_YOU = "哪怕里面还提到了别人、或者问的是别人的事，这一句也是冲你说的，要回应。"
+_FOR_YOU = ("哪怕里面还提到了别人、问的是别人的事，或者话是对大家说的（“有人…吗”“大家…”这样的说法），"
+            "这一句也是冲你说的，要回应。")
 
 
 def _addressed_line(addressed: str) -> str:

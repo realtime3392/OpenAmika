@@ -602,11 +602,12 @@ class NamesInAPublicNote(unittest.TestCase):
         self.assertIn("[你的名字] 在这里大家叫你 Gemma4Amika / Amika / Gemma（Gemma 是你跑的模型的名字", note)
         self.assertNotIn("[你的名字]", self.note("mention"))
 
-    def test_every_way_of_being_addressed_says_it_is_for_her_even_when_others_are_named(self):
+    def test_every_way_of_being_addressed_says_it_is_for_her_even_when_said_to_the_room(self):
         for addressed in ("mention", "reply", "name"):
             note = self.note(addressed)
             self.assertIn("[对你说的]", note)
-            self.assertIn("哪怕里面还提到了别人、或者问的是别人的事，这一句也是冲你说的，要回应。", note)
+            self.assertIn("哪怕里面还提到了别人、问的是别人的事，或者话是对大家说的（“有人…吗”“大家…”这样的说法），"
+                          "这一句也是冲你说的，要回应。", note)
         self.assertIn("大家在聊你或你的模型", self.note("name"))
         self.assertNotIn("[对你说的]", self.note(""))
 
