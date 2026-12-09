@@ -1113,7 +1113,8 @@ class WaitingForHer(PublicServer, ServerChannel):
         [in_flight] = list(self.outbox.turns)
         await self.arrives(OWNER, "two", self.dm, guild=None)
         await self.arrives(PASSERBY, "three", self.lobby)
-        self.assertEqual((list(self.outbox.turns), self.given(), self.lobby.typing_now), ([in_flight], ["one"], 1))
+        # No "typing…" yet: her surface model has not chosen to answer
+        self.assertEqual((list(self.outbox.turns), self.given(), self.lobby.typing_now), ([in_flight], ["one"], 0))
         await self.she_answers()
         self.assertEqual(self.lobby.sent, ["mm"])
         self.assertEqual(self.given(), ["one", "two"])
@@ -1669,7 +1670,7 @@ class ReplyTo(PublicServer, ServerChannel):
         self.lobby = RefusingChannel(60, "lobby")
         first = await self.arrives(STRANGER, "never mind", self.lobby)
         self.assertEqual(await self.arrives(PASSERBY, "and me?", self.lobby), None)       # it waits its turn
-        self.assertEqual(self.lobby.typing_now, 1)
+        self.assertEqual(self.lobby.typing_now, 0)                # she has not chosen to answer yet
         await self.outbox.on_event("surface_done", {"turn_id": first, "reply": "oh!"})
         await settle()
         # her brain has not said "end" for the first turn, and it is over all the same
