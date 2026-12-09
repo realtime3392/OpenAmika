@@ -47,7 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from core import (CONFIG_PATH, LIMITS, TERMINAL_EVENTS, TITLES, ChimeAsk, ChimeDecider, Heard,  # noqa: E402
                   ListenSettings, Place, Room, Said, apply_update, discord_mentions, incoming_text, light,
                   listen_settings, load_config, place_for, present_people, public_view, replies_from, save_config,
-                  sender_tag, split_message, turn_context)
+                  sender_tag, she_answers, split_message, turn_context)
 from advisors import CHIME_ADVISORS, never_chime  # noqa: E402
 
 try:
@@ -239,6 +239,7 @@ class Turn:
     def __init__(self, turn_id, chat, proactive=False):
         self.turn_id, self.chat, self.proactive = turn_id, chat, proactive
         self.done = asyncio.Event()
+        self.answers = asyncio.Event()  # her surface model chose to answer: "typing…" may show from now on
         self.lock = asyncio.Lock()
         self.protected = False
         self.sent = 0
@@ -273,16 +274,35 @@ class Outbox:
         turn = Turn(f"msg-{uuid.uuid4().hex[:12]}", chat)
         self.turns[turn.turn_id] = turn
         log.info(f"{chat.label} → her: {text[:80]!r}")
+        # "typing…" waits for her answer to begin. Shown from the start, it was up for every message she then
+        # chose not to answer, and a room read that as being ignored.
+        typing = asyncio.create_task(self._typing_once_she_answers(turn))
         try:
-            async with chat.typing():
-                await brain.send(text, turn.turn_id, chat.context(), channel=platform)
-                try:
-                    await asyncio.wait_for(turn.done.wait(), TURN_TIMEOUT_S)
-                except asyncio.TimeoutError:
-                    log.warning(f"turn {turn.turn_id}: no end after {TURN_TIMEOUT_S}s")
+            await brain.send(text, turn.turn_id, chat.context(), channel=platform)
+            try:
+                await asyncio.wait_for(turn.done.wait(), TURN_TIMEOUT_S)
+            except asyncio.TimeoutError:
+                log.warning(f"turn {turn.turn_id}: no end after {TURN_TIMEOUT_S}s")
         finally:
+            typing.cancel()             # over or given up: the indicator goes now, before any wait for the lock
             self.turns.pop(turn.turn_id, None)
             chat.closed()
+
+    @staticmethod
+    async def _typing_once_she_answers(turn):
+        """"typing…" from the moment her surface model chooses to answer until the turn ends; never for a
+        message she does not answer."""
+        answers = asyncio.create_task(turn.answers.wait())
+        ends = asyncio.create_task(turn.done.wait())
+        try:
+            await asyncio.wait({answers, ends}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            answers.cancel()
+            ends.cancel()
+        if turn.done.is_set():
+            return
+        async with turn.chat.typing():
+            await turn.done.wait()
 
     async def on_event(self, event, data):
         turn_id = str(data.get("turn_id") or "")
@@ -300,6 +320,11 @@ class Outbox:
             asyncio.create_task(self._typing_until_done(turn))
             return
         async with turn.lock:                 # events arrive concurrently: "end" must wait for a send still in flight
+            if event == "surface_done":
+                if she_answers(data):
+                    turn.answers.set()
+                else:
+                    log.info(f"turn {turn_id}: she chose not to answer (status: {str(data.get('status') or '')[:40]})")
             for text in replies_from(event, data):
                 await self._deliver(turn, text, system=(event == "error"))
             if event in TERMINAL_EVENTS:

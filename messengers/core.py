@@ -667,6 +667,14 @@ class ChimeAsk:
 TERMINAL_EVENTS = ("end", "error", "dropped")     # dropped: the brain discarded the turn unfinished
 
 
+def she_answers(data: dict) -> bool:
+    """Whether the surface_done of a turn means she will say something: a quick line, or a think mode that
+    hands the turn to her deep layer. A say turn with no reply is her choosing not to answer (a message that
+    was not for her, or one left unfinished), and nothing follows it but the turn's end."""
+    data = data or {}
+    return bool(her_text(data.get("reply"))) or str(data.get("mode") or "") in ("think", "say+think")
+
+
 def replies_from(event: str, data: dict) -> list:
     """Her message(s) carried by one brain event. surface_done carries her quick line, deep_done her real
     reply (already deduplicated against the quick line by the brain); an error is told as a system line."""
