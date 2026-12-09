@@ -833,7 +833,8 @@ class WaitingForHer(PublicServer, ServerChannel):
         [in_flight] = list(self.outbox.turns)
         await self.arrives(OWNER, "two", self.dm, guild=None)
         await self.arrives(PASSERBY, "three", self.lobby)
-        self.assertEqual((list(self.outbox.turns), self.given(), self.lobby.typing_now), ([in_flight], ["one"], 1))
+        # No "typing…" yet: her surface model has not chosen to answer
+        self.assertEqual((list(self.outbox.turns), self.given(), self.lobby.typing_now), ([in_flight], ["one"], 0))
         await self.she_answers()
         self.assertEqual(self.lobby.sent, ["mm"])
         self.assertEqual(self.given(), ["one", "two"])
