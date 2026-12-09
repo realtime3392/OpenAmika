@@ -1018,7 +1018,7 @@ class SwitchedOff(OffSwitch):
         await self.arrives(PASSERBY, "three", self.square)
         await self.arrives(FRIEND, "four", FakeChannel(99, "dm"), guild=None)
         await self.arrives(PASSERBY, "five", self.lobby)
-        self.assertEqual((self.given(), self.square.typing_now), (["one", "one", "one", "two"], 1))
+        self.assertEqual((self.given(), self.square.typing_now), (["one", "one", "one", "two"], 0))   # not yet chosen
         with self.assertLogs("messengers", "INFO") as logs:
             await self.outbox.on_event("surface_done", {"turn_id": in_flight, "reply": "rude again"})
             await self.outbox.on_event("deep_done", {"turn_id": in_flight, "speech": "a perfectly fine line"})
