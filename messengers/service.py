@@ -83,6 +83,7 @@ class Chat:
     yields = False                  # this turn lets every turn that does not yield go first (Outbox)
     max_wait_s = None               # a number: the turn is dropped unanswered once it has waited that long for her
     outbound = None                 # an Outbound: what her lines pass on their way into a public place
+    sounds = False                  # her sound tags become emoji in this chat's messages (sfx_emoji; set per turn)
     off = False                     # nothing more is sent from this chat (Outbound.off says when, for a public place)
 
     def __init__(self, key, label):
@@ -95,7 +96,7 @@ class Chat:
         return {"platform": self.platform, "chat_id": self.key, "label": self.label, "his": self.his()}
 
     def context(self):
-        return turn_context(self.platform, self.sender, self.people)
+        return turn_context(self.platform, self.sender, self.people, sounds=self.sounds)
 
     def origin(self):
         """Who wrote the message this chat answers and who may later be told what was said (brain/f_origin.py).
@@ -141,7 +142,7 @@ class DiscordChat(Chat):
 
     def context(self):
         return turn_context(self.platform, self.sender, self.people, owner=self.owner, heard=self.heard,
-                            addressed=self.addressed, public=self.public, names=self.names)
+                            addressed=self.addressed, public=self.public, names=self.names, sounds=self.sounds)
 
     def origin(self):
         """A public place is its own audience: what is said there may be repeated there, and nothing said
@@ -490,6 +491,7 @@ class Outbox:
         # chose not to answer, and a room read that as being ignored.
         typing = asyncio.create_task(self._typing_once_she_answers(turn))
         try:
+            chat.sounds = bool(getattr(self.service, "cfg", {}).get("sfx_emoji"))
             await brain.send(text, turn.turn_id, chat.context(), channel=platform, origin=chat.origin())
             try:
                 await asyncio.wait_for(turn.done.wait(), TURN_TIMEOUT_S)

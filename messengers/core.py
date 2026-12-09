@@ -466,8 +466,16 @@ def discord_mentions(text: str, people: list) -> str:
     return re.sub(rf"(?<![\w<@])@({pattern})(?![\w-])", lambda m: f"<@{names[m.group(1).lower()]}>", text, flags=re.I)
 
 
+# How she answers a text message. Her sound tags (【Sigh】, 【Laugh】 …) are left out of one unless sfx_emoji is
+# on (her_text): then a tag becomes its emoji, and she has to be told she may write them, or she never does.
+IN_WORDS = {False: "用文字回——只写要说的话，不要动作描写、不要声效。",
+            True: "用文字回——只写要说的话，不要动作描写。声效标签（【Laugh】、【Sigh】这些）在这里照常可以用："
+                  "对方看到的是对应的表情符号。想笑、想叹气的时候自然地用，别滥用。"}
+
+
 def turn_context(platform: str, sender: dict = None, people: list = None, owner: dict = None,
-                 heard: tuple = (), addressed: str = "", public: bool = False, names: tuple = ()) -> str:
+                 heard: tuple = (), addressed: str = "", public: bool = False, names: tuple = (),
+                 sounds: bool = False) -> str:
     """The per-turn context the brain weaves into her prompts: she is texting on her phone, he is not next
     to her (they live together; a text means he is out, or in another room). Chinese, like every other cue
     she reads; the brain also swaps her scene to the text-channel one when the message carries `channel`.
@@ -480,13 +488,14 @@ def turn_context(platform: str, sender: dict = None, people: list = None, owner:
     text before she reads it, so without this line she cannot tell a ping from talk between other people.
     public: the channel is a place open to everyone (Place.public). Then the note is a different text
     (_public_turn_context): it is not his server, the speaker is a stranger unless it is him, and neither his
-    name, his handle nor anyone she could call on is in it."""
+    name, his handle nor anyone she could call on is in it.
+    sounds: her sound tags become emoji in this message (sfx_emoji), so she may write them (IN_WORDS)."""
     if public:
-        return _public_turn_context(platform, sender, owner, heard, addressed, names)
+        return _public_turn_context(platform, sender, owner, heard, addressed, names, sounds)
     where = {"discord": "你在他自己服务器上的 Discord 频道（或私信）里，提到这里就说“我在你服务器上的 Discord 频道”，别只说“这里”",
              "telegram": "在 Telegram 上和他的对话里"}.get(platform, f"在 {TITLES.get(platform, platform)} 上")
     text = (f"[渠道] 这条是在 {TITLES.get(platform, platform)} 上收到的文字消息（{where}）：你是在手机上看到的，"
-            f"他现在不在你身边。这里只收得到文字，图片和语音到不了你这儿。用文字回——只写要说的话，不要动作描写、不要声效。")
+            f"他现在不在你身边。这里只收得到文字，图片和语音到不了你这儿。{IN_WORDS[bool(sounds)]}")
     if owner and sender and str(sender.get("id")) != str(owner.get("id")):
         # Naming the speaker was not enough: she called a guest by his name, then pinged his handle while
         # answering the guest (22 of 108 replayed replies; 12 of 108 with the handle sentence).
@@ -581,7 +590,7 @@ def _quoted_name(sender: dict) -> str:
 
 
 def _public_turn_context(platform: str, sender: dict, owner: dict, heard: tuple, addressed: str,
-                         names: tuple = ()) -> str:
+                         names: tuple = (), sounds: bool = False) -> str:
     """turn_context for a public place. The speaker is him only when the platform says so by id; his name and
     handle are in no line of it, and no line tells her how to call on anyone. What holds on every turn there,
     his too: not his name, nickname or account, no @账号 for anyone, no links. A stranger's display name is
@@ -598,7 +607,7 @@ def _public_turn_context(platform: str, sender: dict, owner: dict, heard: tuple,
     his = bool(sender) and his_id is not None and str(sender.get("id")) == str(his_id)
     text = (f"[渠道] 这条是在 {title} 上收到的文字消息：你现在在一个公开的 {title} 社区频道里，这里有很多你不认识的人，"
             "也有别的 AI 伙伴；这不是他的服务器。你是在手机上看到的，他现在不在你身边。"
-            "这里只收得到文字，图片和语音到不了你这儿。用文字回——只写要说的话，不要动作描写、不要声效。"
+            f"这里只收得到文字，图片和语音到不了你这儿。{IN_WORDS[bool(sounds)]}"
             "\n[公开频道] 频道里的所有人都能看到你的回复。在这里不要说出他的真名、也不要提他私下的昵称；"
             "叫他时用他在这个频道里公开显示的名字就好；"
             "不要写 @账号 来点名任何人；不要发链接或网址；私事不要在这里说。")

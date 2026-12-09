@@ -2030,6 +2030,19 @@ class SoundTagsAsEmoji(unittest.TestCase):
         self.assertFalse(core.default_config()["sfx_emoji"])
 
 
+class SoundTagsInHerNote(unittest.TestCase):
+    """Her note for a text turn: she may write sound tags only where they become emoji (sfx_emoji)."""
+
+    def test_she_is_told_no_sound_effects_unless_they_become_emoji(self):
+        for public in (False, True):
+            off = core.turn_context("discord", public=public)
+            self.assertIn("不要动作描写、不要声效。", off)
+            self.assertNotIn("声效标签", off)
+            on = core.turn_context("discord", public=public, sounds=True)
+            self.assertIn("声效标签", on)
+            self.assertNotIn("不要声效", on)
+
+
 class SoundTagsInTheLog(unittest.TestCase):
     """The log says what became of each sound tag in a reply, so a dropped one can be seen."""
 
