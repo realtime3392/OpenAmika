@@ -208,6 +208,52 @@ class Dropped(ServerChannel):
         self.assertEqual(len(await self.mention(FRIEND, "second", at=2000)), 1)
 
 
+class TypingWaitsForHer(ServerChannel):
+    """"typing…" shows once her surface model has chosen to answer. Shown from the start, it was up for every
+    message she then chose not to answer, and a room read that as being ignored."""
+
+    async def a_turn(self, author, text):
+        message = SimpleNamespace(author=author, content=f"<@{HER.id}> {text}", guild=GUILD, channel=self.channel,
+                                  mentions=[HER], reference=None)
+        await self.bot.client.events["on_message"](message)
+        for _ in range(100):                                      # a turn may wait in her line for a moment
+            if self.outbox.turns:
+                break
+            await asyncio.sleep(0.01)
+        [turn_id] = list(self.outbox.turns)
+        return turn_id
+
+    async def test_typing_shows_only_once_she_chooses_to_answer(self):
+        turn_id = await self.a_turn(FRIEND, "not for you")
+        self.assertEqual(self.channel.typing_now, 0)              # sent to her; she has not chosen yet
+        with self.assertLogs("messengers", "INFO") as logs:
+            await self.outbox.on_event("surface_done", {"turn_id": turn_id, "mode": "say", "reply": "",
+                                                        "status": "not-for-me"})
+            await asyncio.sleep(0.01)
+            self.assertEqual(self.channel.typing_now, 0)
+            await self.outbox.on_event("end", {"turn_id": turn_id})
+            await asyncio.sleep(0.05)
+        self.assertEqual((self.channel.sent, self.channel.typing_now, self.outbox.turns), ([], 0, {}))
+        self.assertTrue(any("chose not to answer (status: not-for-me)" in line for line in logs.output))
+
+        turn_id = await self.a_turn(FRIEND, "and this one?")
+        await self.outbox.on_event("surface_done", {"turn_id": turn_id, "mode": "think", "reply": ""})
+        await asyncio.sleep(0.01)
+        self.assertEqual(self.channel.typing_now, 1)              # her deep layer is writing the answer
+        await self.outbox.on_event("deep_done", {"turn_id": turn_id, "speech": "smaller numbers"})
+        await self.outbox.on_event("end", {"turn_id": turn_id})
+        await asyncio.sleep(0.05)
+        self.assertEqual((self.channel.sent, self.channel.typing_now, self.outbox.turns),
+                         (["smaller numbers"], 0, {}))
+
+    def test_her_surface_choice_is_read_from_its_mode_and_reply(self):
+        self.assertTrue(core.she_answers({"mode": "say", "reply": "oh, hi!"}))
+        self.assertTrue(core.she_answers({"mode": "think", "reply": ""}))
+        self.assertTrue(core.she_answers({"mode": "say+think", "reply": "hmm,"}))
+        self.assertFalse(core.she_answers({"mode": "say", "reply": "", "status": "not-for-me"}))
+        self.assertFalse(core.she_answers({}))
+
+
 class Companions(ServerChannel):
     """Another companion is a bot account on her allow list."""
 
