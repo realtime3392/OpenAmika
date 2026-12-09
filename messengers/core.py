@@ -227,11 +227,24 @@ def _sfx_as_emoji(match) -> str:
     return f" {emoji} " if emoji else " "
 
 
+def _deep_words(data: dict) -> str:
+    """Her real reply as a deep_done event carries it, with her sound tags still in it. The brain takes them
+    out of `speech` (po_contract.parse_response) and leaves them in `segments`, the same words in pieces for
+    her voice; so the segments are read, and `speech` only when an event has none."""
+    segments = data.get("segments")
+    if isinstance(segments, list):
+        words = " ".join(str(part.get("text") or "").strip() for part in segments if isinstance(part, dict)).strip()
+        if words:
+            return words
+    return data.get("speech")
+
+
 def sound_tags(event: str, data: dict, sfx_emoji: bool = False) -> str:
     """What became of the sound tags in the reply a brain event carries, for the log: "Sigh → 😮‍💨, Light_cough
     dropped". "" when the reply has none. The tags only, never her words. Control markers (【想想】) are not
     sound tags."""
-    raw = (data or {}).get("reply" if event == "surface_done" else "speech" if event == "deep_done" else "")
+    data = data or {}
+    raw = data.get("reply") if event == "surface_done" else _deep_words(data) if event == "deep_done" else ""
     out = []
     for match in _SFX_RE.finditer(str(raw or "")):
         tag = " ".join(match.group(0)[1:-1].split())
@@ -1445,7 +1458,9 @@ def replies_from(event: str, data: dict, sfx_emoji: bool = False) -> list:
         text = her_text(data.get("reply"), sfx_emoji)
         return [text] if text else []
     if event == "deep_done":
-        text = her_text(data.get("speech"), sfx_emoji)
+        # Without sfx_emoji her words are `speech` as they always were; with it, the words that still hold
+        # her sound tags.
+        text = her_text(_deep_words(data) if sfx_emoji else data.get("speech"), sfx_emoji)
         return [text] if text else []
     if event == "error":
         message = " ".join(str(data.get("message") or "the brain reported an error").split())

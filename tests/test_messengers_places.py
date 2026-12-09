@@ -2043,6 +2043,30 @@ class SoundTagsInHerNote(unittest.TestCase):
             self.assertNotIn("不要声效", on)
 
 
+class SoundTagsOfHerRealReply(unittest.TestCase):
+    """A deep_done event as the brain sends it: `speech` without her sound tags, `segments` with them."""
+    EVENT = {"speech": "Oh no. Again? Go to bed.", "thought": "poor thing",
+             "segments": [{"text": "Oh no.【Sigh】Again?", "tone": "casual_caring"},
+                          {"text": "【Light_cough】Go to bed.", "tone": "casual_playful"}]}
+
+    def test_the_tags_are_found_in_the_segments_and_become_emoji_when_the_switch_is_on(self):
+        self.assertEqual(core.sound_tags("deep_done", self.EVENT, True),
+                         "Sigh → \U0001F62E\u200d\U0001F4A8, Light_cough dropped")
+        self.assertEqual(core.sound_tags("deep_done", self.EVENT, False), "Sigh dropped, Light_cough dropped")
+        self.assertEqual(core.replies_from("deep_done", self.EVENT, True),
+                         ["Oh no. \U0001F62E\u200d\U0001F4A8 Again? Go to bed."])
+
+    def test_with_the_switch_off_her_words_are_the_speech_as_before(self):
+        self.assertEqual(core.replies_from("deep_done", self.EVENT), ["Oh no. Again? Go to bed."])
+        self.assertEqual(core.replies_from("deep_done", {**self.EVENT, "speech": "only this"}), ["only this"])
+
+    def test_an_event_without_usable_segments_falls_back_to_the_speech(self):
+        for segments in (None, [], "x", [{}], [{"text": ""}], [None, 5]):
+            event = {"speech": "Mm.【Yawn】", "segments": segments}
+            self.assertEqual(core.replies_from("deep_done", event, True), ["Mm. \U0001F971"], segments)
+            self.assertEqual(core.sound_tags("deep_done", event, True), "Yawn → \U0001F971")
+
+
 class SoundTagsInTheLog(unittest.TestCase):
     """The log says what became of each sound tag in a reply, so a dropped one can be seen."""
 

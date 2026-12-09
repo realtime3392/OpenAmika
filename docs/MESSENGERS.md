@@ -34,6 +34,11 @@ becomes it, on Discord and Telegram alike: Laugh 😆, Can_t_help_laughing 🤣,
 Deep_breath 😌, Yawn 🥱, Sniff 🥲. Light_cough and Throat_clear are still left out. Her voice is
 not affected. The post check and `never_say` see the line with its emoji.
 
+The tags of her real reply are read from the `segments` of the brain's `deep_done` event. Its `speech` field
+is the same words with every sound tag already taken out, so a service that reads only `speech` never sees
+one: on one install with the switch on, 184 of 383 deep replies in two days carried a tag and none of 639
+Discord turns showed an emoji.
+
 Her note for a text turn tells her to write no sound effects, since they would be left out. With the
 switch on it tells her the opposite: that she may use the tags and that the other person sees an emoji.
 
