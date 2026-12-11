@@ -1697,7 +1697,7 @@ class ReplyTo(PublicServer, ServerChannel):
                                    "public place")
             self.assertFalse(any("is gone" in entry for entry in logs.output), refusal)
 
-    async def test_a_refusal_of_a_later_message_ends_the_turn_too_and_what_was_delivered_stays_hers(self):
+    async def test_a_refusal_of_a_later_message_ends_the_turn_too_and_what_was_sent_stays_hers(self):
         self.lobby = RefusingChannel(60, "lobby", AUTOMOD, after=1)
         first = await self.arrives(STRANGER, "tell me", self.lobby)
         await self.outbox.on_event("surface_done", {"turn_id": first, "reply": "oh!"})
@@ -1768,7 +1768,7 @@ class ReplyTo(PublicServer, ServerChannel):
         self.assertEqual(calls, [("send", "me"), ("protect",), ("speech_done", first), ("send", "me?")])
         self.assertEqual(len(self.lobby.sent), 1)
 
-    async def test_a_turn_is_protected_once_its_first_message_is_delivered_wherever_it_is(self):
+    async def test_a_turn_is_protected_once_its_first_message_is_sent_wherever_it_is(self):
         self.den = RefusingChannel(51, "den", SERVER_ERROR, after=2)
         with self.assertLogs("messengers", "WARNING") as logs:
             await self.mention(FRIEND, "tell me everything", channel=self.den, answer="word " * 1000)
