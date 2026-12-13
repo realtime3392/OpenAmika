@@ -32,10 +32,15 @@ APP_NAME='OpenAmika'
 # nothing about him, later corrections win, and anything not recorded is not
 # remembered. An empty cfg['memory_block_header'] switches it off.
 DEFAULT_MEMORY_HEADER=('【记忆记录】下面是我记得的、和他以前的对话原话，以及从原话里记下的要点，前面写着大概是多久以前。'
-    '写着别人名字的，是那个人在别处跟我说的，只代表那个人自己这么说，不是他的事；'
     '我以前说过的话只代表我当时怎么说，不能证明他的事；说“后来被更正了”的，以更正后的说法为准。'
     '他问我是否还记得某件事、他有没有说过某件事、或者当初为什么那样说时，先查这些记录再回答：'
     '记录里有的就照记录说；记录和对话里都没有的，就老实说不记得，不要猜、不要编。')
+# Added after the header's first sentence only when what was recalled holds someone else's words (a guest in a DM,
+# a friend), so the header of a recall of his own words is the one it always was.
+OTHER_SPEAKERS_SENTENCE='写着别人名字的，是那个人在别处跟我说的，只代表那个人自己这么说，不是他的事；'
+def with_other_speakers(header):
+    cut=header.find('。')+1
+    return header[:cut]+OTHER_SPEAKERS_SENTENCE+header[cut:] if cut else header+OTHER_SPEAKERS_SENTENCE
 # The same header for a turn outside his company (f_origin): there the records are what people in that room
 # said, each about themselves, and nothing in them is about him.
 ROOM_MEMORY_HEADER=('【记忆记录】下面是我记得的、在这里以前说过的原话，以及从原话里记下的要点，前面写着大概是多久以前、是谁说的。'
@@ -425,7 +430,7 @@ def install(g):
     # MekaHime_Live_2: the writer prompt, the embedded-document label and speaker_name follow the character.
     persona=str(cfg.get('persona_name','Amika') or 'Amika')
     import f_extract as _f_extract, f_memory as _f_memory, f_method as _f_method
-    for _mod in (_f_extract,_f_memory,_f_method,po_contract):_mod.PERSONA_NAME=persona
+    for _mod in (_f_extract,_f_memory,_f_method,po_contract,f_origin):_mod.PERSONA_NAME=persona
     g['F_PERSONA_NAME']=persona
     # R19: 我心想 lines stay only on the last few turns of the history window.
     g['HISTORY_THOUGHT_TURNS']=int(cfg.get('history_thought_turns',3))
@@ -522,7 +527,7 @@ def install(g):
         rows=_f_extract.extraction_rows(events)
         chunk={'id':'chunk-'+chunk_id,'events':rows}
         body={'model':'claude-sonnet-5','max_tokens':4096,'thinking':{'type':'disabled'},
-              'system':_f_extract.writer_prompt(persona),'messages':[{'role':'user','content':json.dumps(rows,ensure_ascii=False,separators=(',',':'))}]}
+              'system':_f_extract.writer_prompt(persona,rows),'messages':[{'role':'user','content':json.dumps(rows,ensure_ascii=False,separators=(',',':'))}]}
         data=json_call('anthropic','claude-sonnet-5',g['ANTHROPIC_BASE'],g['_anthropic_headers'](),body,'memory_write')
         raw=''.join(x.get('text','') for x in data.get('content',[]) if x.get('type')=='text')
         facts,rejected=parse_isolated_facts(raw,chunk)
@@ -736,12 +741,19 @@ def install(g):
         with g['_hist_lock']:
             return f_origin.audience_of(getattr(local,'turn_id','') or '',g['_find_turn'])
     g['_current_audience']=current_audience
+    # The turn whose prompt this thread builds: webui reads its channel and voice through it (_turn_delivery).
+    g['_current_turn_id']=lambda:getattr(local,'turn_id','') or ''
     def framed(text):
         text=(text or '').strip()
         if not text or not memory_header:return text
         with g['_hist_lock']:
-            viewer=f_origin.audience_of(getattr(local,'turn_id','') or '',g['_find_turn'])
-        return (memory_header if viewer==f_origin.OWNER else ROOM_MEMORY_HEADER)+'\n'+text
+            current=getattr(local,'turn_id','') or ''
+            viewer=f_origin.audience_of(current,g['_find_turn'])
+            turn=g['_find_turn'](current) if current else None
+        if viewer!=f_origin.OWNER:return ROOM_MEMORY_HEADER+'\n'+text
+        # the retrieval of this turn says whether what it recalled holds someone else's words (f_method)
+        others=bool(((turn or {}).get('f_retrieval') or {}).get('other_speakers'))
+        return (with_other_speakers(memory_header) if others else memory_header)+'\n'+text
     def memory_block():
         # The surface gets its own (smaller) rendering and no heading; deep and
         # reflection get the deep-budget rendering under the heading.
@@ -759,9 +771,10 @@ def install(g):
     def recent_for(current):
         with g['_hist_lock']:
             all_turns=g['CONVERSATION_HISTORY']
-            # A turn outside his company sees only what was said in its own audience (f_origin).
+            # Every audience sees only what was said in it (f_origin.visible), his company too: twenty turns in a
+            # public place must not push his own out of his window, nor sit in the prompt that carries his tools.
             viewer=f_origin.audience_of(current,lambda tid:next((t for t in all_turns if t['turn_id']==tid),None))
-            if viewer!=f_origin.OWNER:all_turns=[t for t in all_turns if f_origin.visible(t,viewer)]
+            all_turns=[t for t in all_turns if f_origin.visible(t,viewer)]
             endpoint=next((i+1 for i,t in enumerate(all_turns) if t['turn_id']==current),len(all_turns))
             return history_window(all_turns,endpoint,keep=cfg.get('recent_turns',15),step=cfg.get('history_window_step',5),
                                   max_chars=cfg.get('recent_chars',20000))
@@ -797,6 +810,7 @@ def install(g):
                       and f_origin.visible(t,viewer)]
                 # A reflection-initiated (open) turn searches with its own cue.
                 query=original_user or entry.get('inject_cue','') or entry.get('open_cue','')
+                said=[turn]                     # the turns whose words the query holds
                 # Follow-up references retain preceding user turns, not prior
                 # assistant claims. This is a disclosed live query adaptation,
                 # revised 2026-09-26: a short follow-up ("I told you", "do you not
@@ -813,15 +827,19 @@ def install(g):
                     if original_user and len(query.strip())<cfg.get('followup_reachback_max_chars',100) and _FOLLOWUP_CUE.search(query):
                         min_chars=cfg.get('followup_anchor_min_chars',40)
                         anchor=next((t for t in reversed(recent) if len(t['f_user_text'].strip())>=min_chars),recent[-1])
-                    parts=[anchor['f_user_text']]
-                    if recent[-1] is not anchor:parts.append(recent[-1]['f_user_text'])
+                    parts=[anchor['f_user_text']];said.append(anchor)
+                    if recent[-1] is not anchor:parts.append(recent[-1]['f_user_text']);said.append(recent[-1])
                     query='\n'.join(parts+[query])
+                # anyone but him whose words are in it: the cached vector of the query names them, so forgetting one
+                # of them takes it too, also when their turn is gone from her history unremembered (forget_speaker)
+                speakers=sorted({str(f_origin.speaker(t)['id']) for t in said
+                                 if not f_origin.by_owner(t) and f_origin.speaker(t).get('id')})
             # R16: events still visible in the recent history window are not
             # retrieved again (no backfill from lower ranks).
             window={'live-'+t['turn_id'] for t in recent_for(turn_id)}
             with scope('query_embedding',turn_id,cancel=entry['cancel']):
                 result=memory.retrieve(query,exclude_ids=window,now=brain_now(),user_name=user_name,
-                                       lang=memory_language,audience=viewer) if query else {'text':'','source_ids':[],'diagnostics':{}}
+                                       lang=memory_language,audience=viewer,speakers=speakers) if query else {'text':'','source_ids':[],'diagnostics':{}}
             if entry['cancel'].is_set():return
             surface=memory.render(result['packets'],surface_budget) if result.get('packets') else {'text':''}
             diagnostics=dict(result.get('diagnostics',{}))
@@ -859,13 +877,13 @@ def install(g):
         epoch=g['F_WORK_EPOCH'][0]
         with g['_hist_lock']:
             if target_turn_id is None:
-                # Idle rhythm: no triggering turn; look back from the latest turn.
-                history=g['CONVERSATION_HISTORY']
-                # Nothing to look back on: no reflection. Run with no turn, it would build his company's prompt
-                # and hang its result on whatever turn arrives meanwhile, a stranger's included.
-                if not history:return {}
-                turn=history[-1]
-                scope_turn=turn['turn_id']
+                # Idle rhythm: no triggering turn; look back from his company's latest turn (f_origin). A turn in a
+                # public place or with someone else is not his conversation's rhythm, and its words are not his.
+                turn=next((t for t in reversed(g['CONVERSATION_HISTORY']) if f_origin.audience(t)==f_origin.OWNER),None)
+                # None of his to look back on (a new install, or only other people's turns): it runs with no turn,
+                # as it always did with an empty history. That is his company's prompt with none of their turns
+                # (recent_for), and its result hangs on no turn (webui.run_thinking_once), so she may speak first.
+                scope_turn=turn['turn_id'] if turn else ''
             else:
                 turn=g['_find_turn'](target_turn_id)
                 if not turn:return {}
@@ -1067,6 +1085,9 @@ def install(g):
         with g['_hist_lock']:
             t=g['_find_turn'](tid)
             if not t or not t.get('protected') or not t.get('f_generation_complete') or not t.get('f_speech_done') or t.get('interrupted') or t.get('inject_cue'):return
+            # A public place is remembered only when its origin says remember (f_origin.remembered, the place's own
+            # setting, off by default): each archive is a model call over what strangers wrote, kept under their ids.
+            if not f_origin.remembered(t):return
             # A reflection-initiated (open) turn has no user speech; it is archived
             # with user="" and its cue. Every other turn needs the user's words.
             open_cue=t.get('open_cue') or ''
@@ -1153,9 +1174,13 @@ def install(g):
         return {'ok':True}
     g['socketio'].on_event('speech_done',speech_done)
     protect=g['_protect_latest']
-    def protected():
-        result=protect()
-        with g['_hist_lock']:tid=g['CONVERSATION_HISTORY'][-1]['turn_id'] if g['CONVERSATION_HISTORY'] else None
+    def protected(*args):
+        # webui's protect protects the calling client's latest turn (ws_protect passes its sid) and names it; that
+        # turn is the one archived, not whichever turn happens to be last.
+        result=protect(*args)
+        tid=result if isinstance(result,str) else None
+        if tid is None and result:
+            with g['_hist_lock']:tid=g['CONVERSATION_HISTORY'][-1]['turn_id'] if g['CONVERSATION_HISTORY'] else None
         if tid:archive_turn(tid)
         return result
     g['_protect_latest']=protected
@@ -1259,6 +1284,12 @@ def install(g):
         # The tool layer is optional (needs the `mcp` package only when actually used);
         # a failure here must never block the brain from starting.
         print(f"[tools] not installed: {tools_error}")
+    try:
+        # The built-in advisor of the messengers service (chime-in, the post check): POST /api/build_f/advise.
+        from f_advise import install_advise
+        install_advise(g,cfg.get('advise_per_hour'))
+    except Exception as advise_error:
+        print(f"[advise] not installed: {advise_error}")
     try:
         from f_persona import install_persona
         install_persona(g)

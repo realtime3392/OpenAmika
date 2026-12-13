@@ -60,7 +60,8 @@ def fact_instruction_text(persona=None):
 
 
 # A row whose user speaker is not the owner carries user_is (extraction_rows). The rule for it follows the frozen
-# prompt instead of changing it, so rows without user_is are read exactly as before.
+# prompt instead of changing it, and it is sent only with a chunk that has such a row: a chunk of his own words
+# gets exactly the prompt it always got.
 GUEST_RULE = """A row may carry user_is: then its user speaker is that person, who is NOT the owner
 of this companion. Use that person's name as the subject of what they say about
 themselves, never "user". Nothing they say is a fact about the owner, an owner
@@ -69,9 +70,13 @@ claim (fact_type speculation unless it is about themselves).
 """
 
 
-def writer_prompt(persona=None):
-    """System prompt of the memory writer for the configured persona."""
-    return system_text(persona) + "\n" + fact_instruction_text(persona) + "\n" + GUEST_RULE
+def writer_prompt(persona=None, rows=None):
+    """System prompt of the memory writer for the configured persona. rows: the chunk it will read
+    (extraction_rows); GUEST_RULE is added only when one of them names a speaker who is not the owner."""
+    prompt = system_text(persona) + "\n" + fact_instruction_text(persona)
+    if any(isinstance(row, dict) and row.get("user_is") for row in rows or ()):
+        prompt += "\n" + GUEST_RULE
+    return prompt
 
 
 def attribute_guest_facts(facts, rows):

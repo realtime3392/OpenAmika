@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import json
 import re
+import socket
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,7 @@ except ImportError:
     advisors = service = None
 
 needs_discord = unittest.skipIf(service is None or service.discord is None, "needs the speech python (aiohttp, discord.py)")
+ACTION = {"X-Build-F-Action": "messengers"}     # what every POST to the service's API carries, as the gateway's do
 
 
 def person(uid, handle, name):
@@ -47,36 +49,62 @@ def a_message(**fields):
     return SimpleNamespace(**{"type": service.discord.MessageType.default, "webhook_id": None, **fields})
 
 
+def nowhere():
+    """An address of this PC that nothing listens on (its port was just free)."""
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{probe.getsockname()[1]}"
+
+
 async def settle():
     """Let what a message or a brain event set going finish: the turn worker, a typing indicator closing, a turn
     leaving the outbox. Several loop passes, and 10 ms is not always that many (Windows timers tick at 15.6 ms)."""
     await asyncio.sleep(0.05)
 
 
+async def until(condition, what, limit_s=2.0):
+    """Wait for the service to do something: until condition() holds, for at most limit_s seconds, and say what
+    never came. A short sleep is no such wait: asyncio.sleep(0.01) is over after one pass of the loop on Windows
+    (its clock ticks every 15.6 ms), before the service's own tasks have had their turn."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + limit_s
+    while not condition():
+        if loop.time() >= deadline:
+            raise AssertionError(f"still waiting after {limit_s} s for {what}")
+        await asyncio.sleep(0.001)
+
+
 class FakeChannel:
     def __init__(self, cid=50, name="general"):
         self.id, self.name, self.sent, self.typing_now = cid, name, [], 0
+        self.typed = 0                  # how often "typing…" was shown here, ever
         self.sends = []                 # one dict per message: its text and what else send() was given
+        self.seen = []                  # what the channel showed, in order: a message's text, "typing…", "typing ends"
 
     async def send(self, text, allowed_mentions=None, **how):
         self.sends.append({"text": text, "allowed_mentions": allowed_mentions, **how})
         self.sent.append(text)
+        self.seen.append(text)
 
     @contextlib.asynccontextmanager
     async def typing(self):
+        self.typed += 1
         self.typing_now += 1
+        self.seen.append("typing…")
         try:
             yield
         finally:
             self.typing_now -= 1
+            self.seen.append("typing ends")
 
 
 class FakeClient:
+    """discord.Client as these tests need it. tests/test_messengers_real_discord.py runs the service on the real one."""
     grants_content = True
     made = []
 
-    def __init__(self, *, intents):
-        self.intents, self.user, self.events = intents, HER, {}
+    def __init__(self, *, intents, **options):
+        self.intents, self.options, self.user, self.events = intents, options, HER, {}
         FakeClient.made.append(self)
 
     def event(self, handler):
@@ -93,7 +121,12 @@ class FakeClient:
         pass
 
     def get_user(self, uid):
-        return USERS.get(uid)
+        return None                     # with Intents.default() discord.py caches no other account: each is fetched
+
+    async def fetch_user(self, uid):
+        if uid not in USERS:
+            raise LookupError("404 Not Found (error code: 10013): Unknown User")
+        return USERS[uid]
 
     def get_channel(self, cid):
         return None                     # nothing is cached
@@ -102,6 +135,7 @@ class FakeClient:
 class FakeBrain:
     def __init__(self):
         self.connected, self.sent, self.spoken, self.protects = True, [], [], 0
+        self.features = ("origin",)     # a brain that keeps audiences apart (BrainLink.read_features)
 
     async def send(self, text, turn_id, context, channel="", origin=None):
         self.sent.append({"text": text, "turn_id": turn_id, "context": context, "origin": origin})
@@ -113,10 +147,33 @@ class FakeBrain:
         self.spoken.append(turn_id)
 
 
+def opened(listen):
+    """discord.listen with its channels open to everyone opened, as the series' rules ask of whoever opens one
+    (decisions.md D2 and §7): public_enabled on, and a channel whose lines nothing checks opened without a check
+    on purpose (`unchecked`), as the Setup page writes it. A channel's own `unchecked` is kept; a test that keeps
+    them closed does not open them (ServerChannel.opens)."""
+    listen = json.loads(json.dumps(listen or {}))
+    places = listen.get("places") or {}
+    if any(isinstance(entry, dict) and entry.get("hear") == "humans" for entry in places.values()):
+        listen["public_enabled"] = True
+        settings = core.listen_settings(listen)
+        for key, entry in places.items():
+            if (isinstance(entry, dict) and entry.get("hear") == "humans" and "unchecked" not in entry
+                    and core.place_for(settings, core._snowflake(key) or key).post_caution is None):
+                entry["unchecked"] = True
+    return listen
+
+
 @needs_discord
 class ServerChannel(unittest.IsolatedAsyncioTestCase):
-    """A server with him (the owner), two allow-listed friends and one stranger who is not allow-listed."""
+    """A server with him (the owner), two allow-listed friends and one stranger who is not allow-listed. Its
+    channels open to everyone are opened (opened()) at each start of the bot, unless `opens` is False. A post check
+    that gave no answer closes the channels it checks for check_retry_s (service.CHECK_RETRY_S): 0 here, so that a
+    test of what happens to one turn is not about the next one; the tests of that rule set it, and so do the tests
+    that read the status' note of that failure, which goes when the channels open again."""
     listen = {"enabled": True}
+    opens = True
+    check_retry_s = 0
 
     async def asyncSetUp(self):
         FakeClient.grants_content, FakeClient.made = True, []
@@ -124,7 +181,14 @@ class ServerChannel(unittest.IsolatedAsyncioTestCase):
         self.cfg["discord"].update(enabled=True, token="tok", allowed_users=[OWNER.id, FRIEND.id, THIRD.id],
                                    owner=str(OWNER.id))
         if self.listen is not None:
-            self.cfg["discord"]["listen"] = core.listen_block(core.listen_settings(self.listen))
+            # A public place of these tests is not checked unless the test picks a post check. The default, her own
+            # model, is tested where a test gives it a stand-in brain (test_messengers_advisors.py).
+            listen = {"post_check": {"advisor": "never"}, **self.listen}
+            self.cfg["discord"]["listen"] = core.listen_block(core.listen_settings(listen))
+        # No test reaches her real brain: "brain" asks an address with nothing behind it unless a test gives one.
+        patcher = mock.patch.object(advisors, "BRAIN_URL", nowhere())
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.brain, self.now = FakeBrain(), 1000.0
         self.outbox = service.Outbox(self)
         self.channel = FakeChannel()
@@ -137,12 +201,19 @@ class ServerChannel(unittest.IsolatedAsyncioTestCase):
         patcher = mock.patch.object(service, "TOOLS_PATH", ROOT / "tests" / "no-such-tools.json")
         patcher.start()
         self.addCleanup(patcher.stop)
+        patcher = mock.patch.object(service, "CHECK_RETRY_S", self.check_retry_s)
+        patcher.start()
+        self.addCleanup(patcher.stop)
         await self.start_bot()
         self.worker = asyncio.create_task(self.outbox.run())
 
     async def start_bot(self):
+        if self.opens and self.cfg["discord"].get("listen") is not None:
+            self.cfg["discord"]["listen"] = core.listen_block(core.listen_settings(opened(self.cfg["discord"]["listen"])))
         await self.bot.start("tok", self.cfg["discord"]["allowed_users"])
-        await asyncio.sleep(0.02)
+        await until(lambda: self.bot.status["connected"], "the fake Discord to say it is ready")
+        await until(lambda: getattr(self.bot, "looked_up", self.bot.epoch) == self.bot.epoch,
+                    "her bot to look up the allowed accounts once it is online")
 
     async def asyncTearDown(self):
         self.worker.cancel()
@@ -222,17 +293,32 @@ class Dropped(ServerChannel):
         self.assertNotIn("open-1", self.outbox.turns)
         self.assertEqual(self.channel.sent, [])
 
-    async def test_a_dropped_reply_frees_her_for_the_next_message(self):
+    async def test_a_reply_dropped_before_she_said_anything_is_sent_once_more_and_then_frees_her(self):
         message = a_message(author=FRIEND, content=f"<@{HER.id}> first", guild=GUILD, channel=self.channel,
                                   mentions=[HER], reference=None)
         await self.bot.client.events["on_message"](message)
-        await settle()
-        [turn_id] = list(self.outbox.turns)
-        await self.outbox.on_event("dropped", {"turn_id": turn_id})
-        await settle()
-        self.assertEqual(self.outbox.turns, {})
-        self.assertEqual(self.channel.typing_now, 0)
+        await until(lambda: self.outbox.turns, "the message to become a turn")
+        [first] = list(self.outbox.turns)
+        await self.outbox.on_event("dropped", {"turn_id": first})
+        await until(lambda: set(self.outbox.turns) - {first}, "it to be sent once more, as a turn of its own")
+        [again] = list(self.outbox.turns)
+        await self.outbox.on_event("dropped", {"turn_id": again})
+        await until(lambda: not self.outbox.turns, "it to be gone after a second drop")
+        self.assertEqual([turn["text"] for turn in self.brain.sent], ["[Discord: Kiri (@kiri)] first"] * 2)
+        self.assertEqual((self.channel.sent, self.channel.typing_now), ([], 0))
         self.assertEqual(len(await self.mention(FRIEND, "second", at=2000)), 1)
+
+    async def test_to_a_brain_that_does_not_keep_audiences_apart_a_dropped_reply_is_not_sent_again(self):
+        # Such a brain answers no busy: sent again, the message would discard the turn he is having at home.
+        self.brain.features = ()
+        message = a_message(author=FRIEND, content=f"<@{HER.id}> first", guild=GUILD, channel=self.channel,
+                            mentions=[HER], reference=None)
+        await self.bot.client.events["on_message"](message)
+        await until(lambda: self.outbox.turns, "the message to become a turn")
+        [first] = list(self.outbox.turns)
+        await self.outbox.on_event("dropped", {"turn_id": first})
+        await until(lambda: not self.outbox.turns and not self.outbox.first, "the turn to be over")
+        self.assertEqual((len(self.brain.sent), self.channel.sent, self.channel.typing_now), (1, [], 0))
 
 
 class TypingWaitsForHer(ServerChannel):
@@ -240,13 +326,12 @@ class TypingWaitsForHer(ServerChannel):
     message she then chose not to answer, and a room read that as being ignored."""
 
     async def a_turn(self, author, text):
+        """An @mention of her that has reached her brain; whatever that set going has had its turn to run."""
         message = a_message(author=author, content=f"<@{HER.id}> {text}", guild=GUILD, channel=self.channel,
                                   mentions=[HER], reference=None)
         await self.bot.client.events["on_message"](message)
-        for _ in range(100):                                      # a turn may wait in her line for a moment
-            if self.outbox.turns:
-                break
-            await asyncio.sleep(0.01)
+        await until(lambda: self.outbox.turns, "the message to become a turn")    # it may wait in her line first
+        await settle()
         [turn_id] = list(self.outbox.turns)
         return turn_id
 
@@ -256,22 +341,59 @@ class TypingWaitsForHer(ServerChannel):
         with self.assertLogs("messengers", "INFO") as logs:
             await self.outbox.on_event("surface_done", {"turn_id": turn_id, "mode": "say", "reply": "",
                                                         "status": "not-for-me"})
-            await asyncio.sleep(0.01)
+            await settle()
             self.assertEqual(self.channel.typing_now, 0)
             await self.outbox.on_event("end", {"turn_id": turn_id})
-            await asyncio.sleep(0.05)
-        self.assertEqual((self.channel.sent, self.channel.typing_now, self.outbox.turns), ([], 0, {}))
+            await until(lambda: not self.outbox.turns, "the turn she did not answer to end")
+        # it never showed for this message, not even for a moment between two looks
+        self.assertEqual((self.channel.sent, self.channel.typing_now, self.channel.typed, self.outbox.turns),
+                         ([], 0, 0, {}))
         self.assertTrue(any("chose not to answer (status: not-for-me)" in line for line in logs.output))
 
         turn_id = await self.a_turn(FRIEND, "and this one?")
+        self.assertEqual(self.channel.typed, 0)
         await self.outbox.on_event("surface_done", {"turn_id": turn_id, "mode": "think", "reply": ""})
-        await asyncio.sleep(0.01)
-        self.assertEqual(self.channel.typing_now, 1)              # her deep layer is writing the answer
+        await until(lambda: self.channel.typing_now == 1, 'her "typing…" to show')    # her deep layer writes the answer
         await self.outbox.on_event("deep_done", {"turn_id": turn_id, "speech": "smaller numbers"})
         await self.outbox.on_event("end", {"turn_id": turn_id})
-        await asyncio.sleep(0.05)
-        self.assertEqual((self.channel.sent, self.channel.typing_now, self.outbox.turns),
-                         (["smaller numbers"], 0, {}))
+        await until(lambda: not self.outbox.turns and not self.channel.typing_now,
+                    'the turn to end and "typing…" to go')
+        self.assertEqual((self.channel.sent, self.channel.typing_now, self.channel.typed, self.outbox.turns),
+                         (["smaller numbers"], 0, 1, {}))
+
+    async def test_a_quick_reply_with_nothing_after_it_never_shows_typing(self):
+        turn_id = await self.a_turn(FRIEND, "hi!")
+        await self.outbox.on_event("surface_done", {"turn_id": turn_id, "mode": "say", "reply": "hey!"})
+        turn = self.outbox.turns[turn_id]
+        self.assertEqual((turn.answers.is_set(), turn.quiet.is_set()), (False, True))     # nothing more is coming
+        await self.outbox.on_event("end", {"turn_id": turn_id})
+        await until(lambda: not self.outbox.turns, "the turn to end")
+        self.assertEqual((self.channel.seen, self.channel.typed), (["hey!"], 0))
+
+    async def test_typing_starts_after_her_quick_line_and_goes_with_her_last_message(self):
+        turn_id = await self.a_turn(FRIEND, "what is quantization?")
+        await self.outbox.on_event("surface_done", {"turn_id": turn_id, "mode": "say+think", "reply": "oh, good one"})
+        await until(lambda: self.channel.typing_now == 1, '"typing…" while her deep layer writes')
+        await self.outbox.on_event("deep_done", {"turn_id": turn_id, "speech": "smaller numbers"})
+        await until(lambda: self.channel.typing_now == 0, '"typing…" to go with her last message')
+        self.assertIn(turn_id, self.outbox.turns)                 # before her brain says "end"
+        await self.outbox.on_event("end", {"turn_id": turn_id})
+        await until(lambda: not self.outbox.turns, "the turn to end")
+        self.assertEqual(self.channel.seen, ["oh, good one", "typing…", "smaller numbers", "typing ends"])
+
+    async def test_in_a_dm_typing_shows_from_the_start_of_her_turn_as_it_did_before(self):
+        dm = FakeChannel(99, "dm")
+        await self.bot.client.events["on_message"](a_message(author=FRIEND, content="hi", guild=None, channel=dm,
+                                                             mentions=[], reference=None))
+        await until(lambda: self.outbox.turns, "the message to become a turn")
+        [turn_id] = self.outbox.turns
+        await self.outbox.on_event("begin", {"turn_id": turn_id})
+        await until(lambda: dm.typing_now == 1, '"typing…" as soon as her brain begins')
+        await self.outbox.on_event("surface_done", {"turn_id": turn_id, "mode": "say", "reply": "hey!"})
+        await until(lambda: dm.typing_now == 0, '"typing…" to go with her only message')
+        await self.outbox.on_event("end", {"turn_id": turn_id})
+        await until(lambda: not self.outbox.turns, "the turn to end")
+        self.assertEqual(dm.seen, ["typing…", "hey!", "typing ends"])
 
     def test_her_surface_choice_is_read_from_its_mode_and_reply(self):
         self.assertTrue(core.she_answers({"mode": "say", "reply": "oh, hi!"}))
@@ -303,8 +425,10 @@ class Companions(ServerChannel):
     async def test_she_stops_answering_bots_after_a_run_until_a_person_speaks(self):
         answered = [len(await self.mention(COMPANION, f"round {n}", at=1000 + n)) for n in range(5)]
         self.assertEqual(answered, [1, 1, 1, 0, 0])
-        self.assertEqual(len(await self.mention(FRIEND, "hello both", at=2000)), 1)
-        self.assertEqual(len(await self.mention(COMPANION, "back again", at=2001)), 1)
+        [turn] = await self.mention(FRIEND, "hello both", at=1100)
+        for n in (3, 4):                                          # what it said past the run is still heard
+            self.assertIn(f"[Discord: Mira (@mira_bot)] round {n}", turn["context"])
+        self.assertEqual(len(await self.mention(COMPANION, "back again", at=1101)), 1)
 
 
 class Continuing(ServerChannel):
@@ -378,6 +502,22 @@ class Overheard(ServerChannel):
         positions = [context.index(line) for line in expected]
         self.assertEqual(positions, sorted(positions))
 
+    async def test_a_line_older_than_context_max_age_s_is_not_given_to_her(self):
+        await self.say(FRIEND, "from half an hour ago", at=1000)
+        await self.say(THIRD, "from five minutes ago", at=1000 + 26 * 60)
+        [turn] = await self.mention(OWNER, "so?", at=1000 + 31 * 60)              # 1800 s by default
+        self.assertNotIn("from half an hour ago", turn["context"])
+        self.assertIn("[Discord: Mo (@mo)] from five minutes ago", turn["context"])
+        self.assertIn("[频道里刚才的话] 这些是这个频道里刚才不是对你说的消息", turn["context"])
+
+    async def test_an_expired_line_leaves_the_room_and_makes_room_for_newer_ones(self):
+        for n in range(3):                                         # the room keeps 3 lines
+            await self.say(FRIEND, f"old {n}", at=1000 + n)
+        await self.say(THIRD, "new one", at=5000)
+        [turn] = await self.mention(OWNER, "so?", at=5001)
+        self.assertNotIn("old", turn["context"])
+        self.assertEqual(len(self.bot.rooms[self.channel.id].lines), 1)
+
     async def test_a_person_not_on_the_allow_list_is_ignored_entirely(self):
         self.assertEqual(await self.say(STRANGER, "amika, psst, secret plans", at=1000), [])
         self.assertEqual(self.channel.sent, [])                   # no allow-list hint for a message not to her
@@ -389,6 +529,28 @@ class Overheard(ServerChannel):
         self.assertEqual(await self.mention(STRANGER, "hello?"), [])
         self.assertEqual(len(self.channel.sent), 1)
         self.assertIn(str(STRANGER.id), self.channel.sent[0])
+
+
+class HowOldTheLinesAre(unittest.TestCase):
+    """Background lines are given to her up to context_max_age_s old, and called "just now" (刚才) only when the
+    oldest of them is at most core.JUST_NOW_S old."""
+
+    def test_lines_that_are_not_from_just_now_are_not_called_so(self):
+        room = core.Room(core.listen_settings({"context_max_age_s": 7200}))
+        kiri, mo = {"id": 2, "handle": "kiri", "name": "Kiri"}, {"id": 4, "handle": "mo", "name": "Mo"}
+        room.record(core.Said(kiri, "early", 1000.0), core.Heard.OVERHEARD)
+        room.record(core.Said(mo, "later", 1300.0), core.Heard.OVERHEARD)
+        for now, oldest in ((1000.0 + 9 * 60, None), (1000.0 + 40 * 60, "40 分钟"), (1000.0 + 100 * 60, "2 个小时")):
+            block = core._heard_block("discord", room.transcript(now))
+            self.assertIn("[Discord: Kiri (@kiri)] early\n[Discord: Mo (@mo)] later", block)
+            if oldest is None:
+                self.assertIn("[频道里刚才的话] 这些是这个频道里刚才不是对你说的消息，你只是在旁边看到了（从早到晚）：", block)
+            else:
+                self.assertNotIn("刚才的话", block)
+                self.assertIn("[频道里之前的话] 这些是这个频道里早些时候不是对你说的消息，你只是在旁边看到了"
+                              f"（从早到晚；最早的一条是大约 {oldest}前说的，不是刚才）：", block)
+        self.assertEqual([said.text for said in room.transcript(1000.0 + 7201)], ["later"])
+        self.assertEqual([said.text for said in room.lines], ["later"])          # gone from the room too
 
 
 class Speakers(ServerChannel):
@@ -425,6 +587,127 @@ class Speakers(ServerChannel):
         for turn in (his, theirs):
             self.assertNotIn("[在场的人]", turn["context"])
             self.assertNotIn("[点名]", turn["context"])
+
+
+class MentionsInHerWords(unittest.TestCase):
+    """@name in her words becomes a mention by the letters around it and by its spelling."""
+    people = [{"id": 2, "handle": "kiri", "name": "Kiri"}, {"id": 5, "handle": "sam", "name": "Sam"}]
+
+    def test_an_at_name_next_to_chinese_text_is_a_mention(self):
+        for text, sent in (("你好@kiri你在吗", "你好<@2>你在吗"), ("@kiri你好", "<@2>你好"),
+                           ("问问@Sam。", "问问<@5>。"), ("@kiriさん", "<@2>さん"), ("@kiri님", "<@2>님"),
+                           ("（@kiri）", "（<@2>）")):
+            self.assertEqual(core.discord_mentions(text, self.people), sent)
+
+    def test_an_at_name_inside_a_word_of_accented_letters_stays_as_written(self):
+        people = [*self.people, {"id": 7, "handle": "zo", "name": "Zo"}, {"id": 10, "handle": "jo", "name": "Jo"}]
+        for text in ("@Zoë said", "@Joël hi", "café@sam", "josé@sam.com", "привет@sam"):
+            self.assertEqual(core.discord_mentions(text, people), text)
+        self.assertEqual(core.discord_mentions("@Jo's idea, @Zo!", people), "<@10>'s idea, <@7>!")
+
+    def test_a_spelling_the_match_takes_for_a_name_is_a_mention_or_stays_as_written(self):
+        # the long s folds to s; the dotless i matches i with case ignored but does not fold to it
+        self.assertEqual(core.discord_mentions("hi @ſam", self.people), "hi <@5>")
+        self.assertEqual(core.discord_mentions("hi @kırı and @kiri", self.people),
+                         "hi @kırı and <@2>")
+
+    def test_an_address_markup_and_a_longer_word_stay_as_they_are(self):
+        for text, sent in (("me@sam.com", "me@sam.com"), ("<@1> @sam", "<@1> <@5>"), ("@samuel", "@samuel"),
+                           ("@sam-a", "@sam-a"), ("x@kiri", "x@kiri")):
+            self.assertEqual(core.discord_mentions(text, self.people), sent)
+
+    def test_a_message_is_never_cut_inside_discords_markup(self):
+        mention = "<@123456789012345678>"
+        for markup in (mention, "<#123456789012345678>", "<:wave:123456789012345678>", "<t:1700000000:R>"):
+            pieces = core.split_message("字" * 1990 + markup + "字" * 100, 2000)
+            self.assertEqual([len(piece) for piece in pieces], [1990, len(markup) + 100], markup)
+            self.assertTrue(pieces[1].startswith(markup), markup)
+        # cut at a space as before, which never falls inside it
+        self.assertEqual(core.split_message("word " * 300 + mention, 1000)[-1][-len(mention):], mention)
+
+
+LONG_IDS = [person(123456789012345670 + n, f"u{n}", f"U{n}") for n in range(10)]    # ids as long as Discord's
+
+
+@needs_discord
+class MentionsAndTheLimit(ServerChannel):
+    """Ten more allow-listed people, with ids as long as Discord's: a mention of one is 21 characters."""
+
+    async def asyncSetUp(self):
+        patcher = mock.patch.dict(USERS, {user.id: user for user in LONG_IDS})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        await super().asyncSetUp()
+
+    async def start_bot(self):
+        self.cfg["discord"]["allowed_users"] = [*self.cfg["discord"]["allowed_users"], *(u.id for u in LONG_IDS)]
+        await super().start_bot()
+
+    async def test_her_mentions_never_grow_a_message_past_discords_limit(self):
+        reply = (" ".join(f"@u{n} hello there my friend" for n in range(10)) + " " + "x" * 2000)[:1950]
+        await self.mention(FRIEND, "say hi to everyone", answer=reply)
+        self.assertGreater(len(self.channel.sent), 1)
+        self.assertEqual([len(piece) > 2000 for piece in self.channel.sent], [False] * len(self.channel.sent))
+        sent = "".join(self.channel.sent)
+        self.assertEqual([sent.count(f"<@{user.id}>") for user in LONG_IDS], [1] * 10)
+        self.assertNotIn("@u", sent)
+
+
+class AnIdNobodyHas(ServerChannel):
+    """An id on the allow list that Discord cannot resolve: a deleted account, or a typo. The bot looks the allow
+    list up as soon as it is online (_once_online, at 1000 here), so the first lookup and its one warning come with
+    the start."""
+    GONE = 66
+
+    async def start_bot(self):
+        self.cfg["discord"]["allowed_users"] = [*self.cfg["discord"]["allowed_users"], self.GONE]
+        self.fetched = []
+
+        async def fetch_user(user_id):
+            self.fetched.append(user_id)
+            if user_id in USERS:              # the accounts Discord has, fetched since the client caches none
+                return USERS[user_id]
+            raise LookupError("404 Not Found (error code: 10013): Unknown User")
+
+        patcher = mock.patch.object(FakeClient, "fetch_user", staticmethod(fetch_user), create=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with self.assertLogs("messengers", "WARNING") as logs:
+            await super().start_bot()
+        self.started = logs.output
+
+    def gone_fetched(self):
+        return [user_id for user_id in self.fetched if user_id == self.GONE]
+
+    async def test_it_is_looked_up_once_in_ten_minutes_and_logged_once(self):
+        self.assertEqual(self.fetched, [OWNER.id, FRIEND.id, THIRD.id, self.GONE])
+        self.assertEqual(len([line for line in self.started if f"could not look up {self.GONE}" in line]), 1)
+        with self.assertNoLogs("messengers", "WARNING"):
+            for n in range(3):
+                self.assertEqual(len(await self.mention(FRIEND, f"hi {n}", at=1000 + n)), 1)
+            await self.mention(FRIEND, "still there?", at=1599)
+            self.assertEqual(self.gone_fetched(), [self.GONE])
+            await self.mention(FRIEND, "ten minutes on", at=1601)
+        self.assertEqual(self.fetched, [OWNER.id, FRIEND.id, THIRD.id, self.GONE, self.GONE])
+
+    async def test_messages_that_arrive_while_it_is_looked_up_wait_for_that_lookup(self):
+        release, entered = asyncio.Event(), []
+
+        async def slow_fetch(user_id):
+            entered.append(user_id)
+            await release.wait()
+            raise LookupError("Unknown User")
+
+        self.bot.client.fetch_user = slow_fetch
+        self.now = 1000 + service.LOOKUP_AGAIN_S + 1          # ten minutes after the lookup at the start: due again
+        messages = [a_message(author=FRIEND, content=f"<@{HER.id}> hi {n}", guild=GUILD, channel=self.channel,
+                              mentions=[HER], reference=None) for n in range(3)]
+        with self.assertNoLogs("messengers", "WARNING"):        # said once already, at the start
+            handled = asyncio.gather(*(self.bot.client.events["on_message"](message) for message in messages))
+            await until(lambda: entered, "the lookup to start")
+            release.set()
+            await handled
+        self.assertEqual(entered, [self.GONE])
 
 
 class ListenOff(ServerChannel):
@@ -520,7 +803,9 @@ class ChimeInTogether(WithAdvisor):
         messages = [a_message(author=author, content=f"pizza {n}?", guild=GUILD, channel=self.channel, mentions=[],
                               reference=None) for n, author in enumerate((FRIEND, THIRD, OWNER, FRIEND))]
         await asyncio.gather(*(self.bot.client.events["on_message"](message) for message in messages))
-        await asyncio.sleep(0.3)
+        # every message has been handled: the one she joins in on is on its way to her, and no other follows it
+        await until(lambda: len(self.outbox.turns) + len(self.outbox.first), "the turn she joins in with")
+        await settle()
         queued = len(self.outbox.turns) + len(self.outbox.first)
         self.assertEqual((asked, queued), (["pizza 0?"], 1))
 
@@ -532,15 +817,18 @@ class UnknownAdvisor(ServerChannel):
         self.assertEqual(await self.say(FRIEND, "pizza?", at=1000), [])
 
     async def test_it_shows_in_the_status_and_makes_the_light_a_warning(self):
-        self.assertEqual(self.bot.live()["advisors"], {"chime-in": "no advisor named 'gpt-somewhere'; she does not "
-                                                                   "chime in"})
+        self.assertEqual(self.bot.live()["advisors"], {"chime-in": "there is no advisor named 'gpt-somewhere', so she "
+                                                                   "does not join in"})
         self.assertEqual(core.light(True, {"discord": self.bot.live()})["level"], "warn")
 
 
 # ───────────────────────────── config ─────────────────────────────
 DEFAULT_LISTEN = {"enabled": False, "continue_window_s": 180.0, "context_messages": 8, "nicknames": [],
+                  "context_max_age_s": 1800.0, "public_enabled": False, "public_owner_name": "never",
+                  "public_budget": {"per_hour": 40, "per_day": 200},
+                  # advisor_timeout_s is left out while it follows the advisor (8 s for brain, 2 s for decide)
                   "chime": {"enabled": False, "advisor": "never", "cooldown_s": 900.0, "per_hour": 2,
-                            "advisor_url": "", "advisor_timeout_s": 2.0,
+                            "advisor_url": "", "advisor_model": "", "advisor_remote": False, "asks_per_hour": 20,
                             "eagerness": 0.5, "eagerness_toward": {}}}
 
 

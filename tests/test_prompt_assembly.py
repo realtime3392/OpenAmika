@@ -32,10 +32,11 @@ import json
 import re
 import sys
 import unittest
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from _po_support import PROMPTS, extract_webui, pending_on, prepare_prompt_namespace  # noqa: E402
+from _po_support import FrozenDatetime, PROMPTS, extract_webui, pending_on, prepare_prompt_namespace  # noqa: E402
 import po_contract as pc  # noqa: E402
 
 CURRENT_USER = "Do you remember what I said about the Glass Orchard draft?"
@@ -376,9 +377,14 @@ class PromptAssemblyTests(unittest.TestCase):
         self.assertLess(parts["system"].index(DEEP_REQUEST), parts["system"].rindex(REFLECTION_CLOSING_START))
 
     # ------------------------------------------- what she quotes is posted to the chat
+    def _on_channel(self, channel):
+        """The turn being built came from `channel` ("" the stage): what webui._turn_delivery reads off the turn."""
+        real = self.ns["_turn_delivery"]
+        self.ns["_turn_delivery"] = lambda turn_id=None: (channel, True)
+        self.addCleanup(self.ns.__setitem__, "_turn_delivery", real)
+
     def _deep_on(self, channel, *, self_initiated=False, blurt=None, interrupt=False):
-        self.ns["_CURRENT_CHANNEL"] = channel
-        self.addCleanup(self.ns.__setitem__, "_CURRENT_CHANNEL", "")
+        self._on_channel(channel)
         if not self_initiated:
             return self.deep(blurt=blurt, interrupt=interrupt)
         self._set()
@@ -410,10 +416,91 @@ class PromptAssemblyTests(unittest.TestCase):
                 self.assertNotIn(phrase, parts["system"])
 
     def test_surface_is_not_given_the_chat_rule(self):
-        self.ns["_CURRENT_CHANNEL"] = "discord"
-        self.addCleanup(self.ns.__setitem__, "_CURRENT_CHANNEL", "")
+        self._on_channel("discord")
         for phrase in CHAT_RULE_PHRASES:
             self.assertNotIn(phrase, self.surface()["system"])
+
+
+@pending_on("brain")
+class HerClockIsHis(unittest.TestCase):
+    """Her local clock (the time line and the weekday of her day) is in the prompt of his company only: in a public
+    place or a DM with someone else she cannot tell anyone what time it is where he lives (decision D15)."""
+
+    @classmethod
+    def setUpClass(cls):
+        ns = cls.ns = prepare_prompt_namespace(extract_webui())
+        ns["build_memories_block"] = lambda *a, **k: MEM_A
+        ns["_unconsolidated_turns"] = lambda *a, **k: fixture_turns()
+        cls.viewer = ["owner"]
+        ns["_current_audience"] = lambda: cls.viewer[0]
+
+    def setUp(self):
+        self.viewer[0] = "owner"
+
+    def prompts(self):
+        kw = {"reply_lang": "en"} if "reply_lang" in inspect.signature(self.ns["build_messages"]).parameters else {}
+        return {"deep": self.ns["build_messages"](CURRENT_USER, **kw)["system"],
+                "surface": self.ns["build_surface_messages"](CURRENT_USER)["system"],
+                "reflection": self.ns["build_thinking_messages"](DEEP_REQUEST)["system"]}
+
+    def test_his_own_turn_has_her_clock_and_a_public_turn_has_none(self):
+        for role, system in self.prompts().items():           # the frozen clock: Friday 21:30
+            self.assertIn("现在是星期五晚上21点", system, role)
+            self.assertIn("今天是星期五", system, role)
+        for audience in ("public:discord:60", "dm:discord:2"):
+            self.viewer[0] = audience
+            for role, system in self.prompts().items():
+                with self.subTest(audience=audience, role=role):
+                    self.assertNotIn("现在是", system)
+                    self.assertNotIn("星期", system)
+                    self.assertNotIn("{weekday", system)
+                    self.assertEqual(pc.leftover_placeholders(system), [])
+
+    def test_the_time_lines_of_a_public_turns_history_say_how_long_ago_but_not_the_time_of_day(self):
+        old = dict(fixture_turns()[0], turn_id="t0", ts="2026-09-25 08:40:00")      # this morning, by her clock
+        self.ns["_unconsolidated_turns"] = lambda *a, **k: [old] + fixture_turns()
+        self.addCleanup(self.ns.__setitem__, "_unconsolidated_turns", lambda *a, **k: fixture_turns())
+        periods = ("清晨", "上午", "中午", "下午", "傍晚", "晚上", "深夜", "凌晨")
+
+        def opening():
+            line = next(ln for ln in self.ns["build_deep_history"]().splitlines() if ln.startswith("（下面这段是"))
+            return line
+        self.assertTrue(any(p in opening() for p in periods), opening())
+        self.viewer[0] = "public:discord:60"
+        self.assertFalse(any(p in opening() for p in periods), opening())
+
+    def at(self, fixed, build):
+        """build() with her clock frozen at `fixed`."""
+        clock = type("Clock", (FrozenDatetime,), {"FIXED": fixed})
+        saved = self.ns["datetime"]
+        self.ns["datetime"] = clock
+        try:
+            return build()
+        finally:
+            self.ns["datetime"] = saved
+
+    def test_outside_his_company_the_day_she_had_and_her_scene_do_not_follow_her_clock(self):
+        # the day she had and the scene she is in are picked by her clock (a weekend morning by the lake, the light
+        # off at night): outside his company neither is in the prompt, and the prompt reads the same at any hour
+        self.ns["_unconsolidated_turns"] = lambda *a, **k: []
+        self.addCleanup(self.ns.__setitem__, "_unconsolidated_turns", lambda *a, **k: fixture_turns())
+        zone = FrozenDatetime.FIXED.tzinfo
+        saturday_morning, tuesday_night = datetime(2026, 9, 26, 10, 15, tzinfo=zone), datetime(2026, 9, 29, 23, 40,
+                                                                                               tzinfo=zone)
+        words = ("清晨", "上午", "中午", "下午", "傍晚", "晚上", "深夜", "凌晨", "周末", "星期", "现在是")
+
+        def block():
+            return self.ns["_fill_deep_defaults"]("{daily_context}||{current_scene}||{current_time}",
+                                                  memories_override="", history_override="")
+        self.assertNotEqual(self.at(saturday_morning, block), self.at(tuesday_night, block))      # his company
+        for audience in ("public:discord:60", "dm:discord:2"):
+            self.viewer[0] = audience
+            with self.subTest(audience=audience):
+                text = self.at(saturday_morning, block)
+                self.assertEqual(text, self.at(tuesday_night, block))
+                self.assertEqual([w for w in words if w in text], [], text)
+                self.assertEqual(text, "||" + self.ns["ROOM_SCENE"] + "||")
+                self.assertEqual(self.at(saturday_morning, self.prompts), self.at(tuesday_night, self.prompts))
 
 
 if __name__ == "__main__":

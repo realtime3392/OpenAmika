@@ -57,5 +57,87 @@ class JsonReplyTests(unittest.TestCase):
         self.assertEqual(pc.normalize_deep_raw(raw), raw)
 
 
+# Replies that open with a brace or a fence but are no object of sections the brain rewrites. The voice used to hold
+# each one whole and then call itself on the unchanged text until Python's recursion limit (2026-12 review): she said
+# nothing and her loading emote stayed on.
+NOT_SECTIONS = [
+    '```\n[casual_happy]"Sure, here it is."\n```',
+    '```python\nprint(1)\n```\n[casual_happy]"That prints one."',
+    '{laughs} [casual_happy]"Okay, okay."',
+    '{"speech": "Hi there", ',
+    '{"text": "Hi there"}',
+    '{"speech": ""}',
+    '  \n{ "speech" [casual_happy]"Nope."',
+]
+SECTIONS = [
+    json.dumps({"speech": '{giggles} [casual_happy]"You came back!"'}),
+    '```json\n' + json.dumps({"thought": "他回来了。", "speech": "Welcome back."}, ensure_ascii=False) + '\n```',
+    '{"speech": "Hi there."}',
+]
+
+
+def voice(raw, step):
+    ex = hp.DeepSpeechExtractor()
+    chunks = [raw] if step is None else [raw[i:i + step] for i in range(0, len(raw), step)]
+    parts = []
+    for chunk in chunks:
+        parts.extend(ex.feed(chunk))
+    parts.extend(ex.flush())
+    return " ".join("".join(t for _, t in parts).split()), ex
+
+
+class BraceAndFenceTests(unittest.TestCase):
+    def test_the_voice_says_what_the_brain_posts(self):
+        for raw in NOT_SECTIONS + SECTIONS:
+            want = pc.extract_deep(raw)
+            for step in (1, 3, 7, None):
+                with self.assertNoLogs("yumeha", "ERROR"):
+                    spoken, ex = voice(raw, step)
+                self.assertTrue(ex._finished, (raw, step))
+                self.assertEqual(spoken, want["speech"], (raw, step))
+                self.assertEqual(ex.segments, want["segments"], (raw, step))
+
+    def test_what_the_brain_reads(self):
+        self.assertEqual(pc.extract_deep(NOT_SECTIONS[0])["speech"], "Sure, here it is.")
+        self.assertEqual(pc.extract_deep(NOT_SECTIONS[2])["speech"], "Okay, okay.")
+        self.assertEqual(pc.extract_deep(SECTIONS[0])["speech"], "You came back!")
+        self.assertEqual(pc.extract_deep(SECTIONS[1])["speech"], "Welcome back.")
+        self.assertIn("他回来了。", pc.extract_deep(SECTIONS[1])["thought"])
+
+    def test_a_reply_that_only_opens_with_a_fence_streams(self):
+        raw = NOT_SECTIONS[0]
+        ex = hp.DeepSpeechExtractor()
+        early = ex.feed("```\n")
+        for i in range(4, raw.index("\n```")):
+            early.extend(ex.feed(raw[i]))
+        self.assertIn("Sure, here it is.", "".join(t for _, t in early), "spoken before the closing fence arrives")
+
+    def test_a_brace_that_opens_no_object_streams(self):
+        raw = '{laughs} [casual_happy]"Okay, okay, you win this one."'
+        ex = hp.DeepSpeechExtractor()
+        early = []
+        for i in range(0, len(raw) - 12):
+            early.extend(ex.feed(raw[i]))
+        self.assertIn("Okay, okay", "".join(t for _, t in early))
+
+    def test_what_could_still_be_an_object(self):
+        for head in ("", " ", "`", "``", "```", "```js", "```json\n", "{", "{ ", '{"', '{"spee', '{"speech"', '{"speech":',
+                     '{"a\\"b"', "{}"):
+            self.assertTrue(pc.could_be_json_reply(head), head)
+        for head in ("[", "Hi", "```\n[", "```python\nprint", "{l", "{ laughs", '{"speech" [', "``x", "``` {x"):
+            self.assertFalse(pc.could_be_json_reply(head), head)
+
+    def test_deep_nesting_does_not_raise(self):
+        raw = '{"speech": ' + "[" * 5000 + "]" * 5000 + "}"
+        self.assertEqual(pc.normalize_deep_raw(raw), raw)
+        self.assertEqual(pc.extract_deep(raw)["speech"], "")
+        self.assertEqual(spc.normalize_deep_raw(raw), raw)
+        for step in (None, 97):
+            with self.assertNoLogs("yumeha", "ERROR"):
+                spoken, ex = voice(raw, step)
+            self.assertEqual(spoken, "")
+            self.assertTrue(ex._finished)
+
+
 if __name__ == "__main__":
     unittest.main()

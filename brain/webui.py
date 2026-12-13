@@ -374,11 +374,12 @@ def _is_interrupt_user_msg(user_message: str) -> bool:
 USER_NAME = "User"
 # 她和对方住在哪座城市（build_f.json city，Setup → You & Amika）：模板和 scenes 里的 {city}；f_bridge 覆盖。
 CITY = ""
-# 最近一条对方消息的渠道：""=舞台（语音/打字，他在家），"discord"/"telegram"=文字消息（他不在身边，她在手机上看）。
-# 决定 scenes 用 current_scene 还是 text_scene；ws_message 每条消息刷新。
-_CURRENT_CHANNEL = ""
-# False when the stage has her voice off (the speech server sends "voice": false): her reply is read, not heard.
-_CURRENT_VOICE = True
+# 一轮的渠道和声音（_turn_delivery）：""=舞台（语音/打字，他在家），"discord"/"telegram"=文字消息（他不在身边，她在手机上看）；
+# voice=False：舞台关了她的声音，回复是给人读的。决定 scenes 用 current_scene 还是 text_scene、深层加不加
+# CHAT_SPEECH_RULE / VOICE_REPLY_NOTE。每条消息自己带着（ws_message 记在这一轮和它的 _ws_active 条目上），
+# 不是全局的：别的客户端的一条消息改不了正在拼的这一轮。她自己开口的一轮没有消息，按她要发去的那个客户端上
+# 他最近一次怎么跟她说话：sid -> (channel, voice)，只记他自己人中间的消息（ws_message）。
+_CLIENT_CHANNEL: dict = {}
 # A spoken reply stays short (2026-11-09, item 16): about four sentences unless he asks for a story or for more. Text
 # (Discord / Telegram, or the page with her voice off) keeps the long form. Prompt only: no code cuts her reply. It
 # opens the deep's per-turn instruction ({deep_instruction}, after the cached prefix), so the cache is unaffected.
@@ -909,9 +910,10 @@ def _history_speech(t: dict) -> str:
 REPEAT_LOOKBACK = 3
 
 
-def _unrepeated(turn_id: str, deep_raw: str) -> tuple:
-    """A turn she starts herself, checked against her last REPEAT_LOOKBACK turns that said something
-    (po_contract.unrepeated): (the line it repeats or None, what is left to say)."""
+def _unrepeated(turn_id: str, deep_raw: str = None):
+    """A turn she starts herself, checked against what she said in her last REPEAT_LOOKBACK turns that said
+    something (newest first). With deep_raw: po_contract.unrepeated, (the line it repeats or None, what is left to
+    say). Without: those lines, for the check while the turn streams (po_contract.opening_repeats)."""
     said = []
     with _hist_lock:
         ids = [t.get("turn_id") for t in CONVERSATION_HISTORY]
@@ -922,6 +924,8 @@ def _unrepeated(turn_id: str, deep_raw: str) -> tuple:
                 said.append(speech)
             if len(said) == REPEAT_LOOKBACK:
                 break
+    if deep_raw is None:
+        return said
     return po_contract.unrepeated(deep_raw, said)
 
 
@@ -948,10 +952,12 @@ def _history_time_notes(turns: list) -> tuple:
     opening = closing = ""
     first = next((w for w in whens if w is not None), None)
     last = next((w for w in reversed(whens) if w is not None), None)
+    # 不在他自己人中间的一轮：只说隔了多久，不说那是几点钟的时段（她的钟只给他，f_origin，D15）
+    clockless = _current_audience() != f_origin.OWNER
     if first is not None and now is not None and (now - first).total_seconds() / 60.0 > gap:
-        opening = f"（下面这段是{po_contract.when_phrase(first, now)}的对话）"
+        opening = f"（下面这段是{po_contract.when_phrase(first, now, date_only=clockless)}的对话）"
     if last is not None and now is not None and (now - last).total_seconds() / 60.0 > gap:
-        closing = f"（上一轮是{po_contract.when_phrase(last, now)}，现在是新的一段）"
+        closing = f"（上一轮是{po_contract.when_phrase(last, now, date_only=clockless)}，现在是新的一段）"
     return opening, separators, closing
 
 
@@ -999,6 +1005,11 @@ def _pinned_plan(visible_hints: list, shown_ids: set | None = None) -> str:
     if shown_ids is not None:
         # 不在他自己人中间的一轮（f_origin）：只认挂在这次看得到的轮次上的计划。
         entries = [e for e in entries if e.get("after_turn_id") in shown_ids]
+    else:
+        # 他自己人中间的一轮：挂在别处一轮上（公开频道里、和别人的私信里）的计划不是她对他的打算。
+        with _hist_lock:
+            entries = [e for e in entries if not e.get("after_turn_id")
+                       or f_origin.audience(_find_turn(e["after_turn_id"])) == f_origin.OWNER]
     for e in reversed(entries):
         plan = _clean_hint_piece(e.get("计划", ""))
         if plan:
@@ -1228,12 +1239,39 @@ def _city_text() -> str:
 
 # 不在他自己人中间的一轮（f_origin：公开频道、和别人的私信）里，她的设定照旧，只是不写他的名字和城市。
 ROOM_USER_NAME, ROOM_CITY = "他", "这座城市"
+# 那样的一轮里她此刻的场景（_fill_deep_defaults）：scenes.json 的场景是按她的钟挑的，这一句不带时间。
+ROOM_SCENE = "你拿着手机，在看这条消息。"
 _room_scenes = None     # (他自己人那份 _scenes_cache 的 id, 换成 ROOM_* 的那份)
 
 
 def _current_audience() -> str:
     """正在拼 prompt 的这一轮能给谁看（f_origin）。f_bridge 换成按本线程正在处理的那一轮算。"""
     return f_origin.OWNER
+
+
+def _current_turn_id() -> str:
+    """正在拼 prompt 的这一轮的 id；没有就是 ""。f_bridge 换成本线程正在处理的那一轮（它的 thread-local turn_id）。"""
+    return ""
+
+
+def _turn_delivery(turn_id: str | None = None) -> tuple:
+    """(channel, voice)：这一轮的回复怎么到对方那里。channel ""=舞台（他在家），"discord"/"telegram"=文字消息；
+    voice=False：舞台关了她的声音。一条消息自己带着这两样（ws_message → _start_message_gen，记在 _ws_active 条目
+    和这一轮上）；她自己开口 / 注入的一轮发给哪个客户端，就按他最近在那个客户端上怎么跟她说话（_CLIENT_CHANNEL）。
+    turn_id 不给 = 正在拼 prompt 的这一轮（_current_turn_id）；一轮都没有 = 舞台、有声音。"""
+    if turn_id is None:
+        turn_id = _current_turn_id()
+    if not turn_id:
+        return "", True
+    with _ws_active_lock:
+        entry = _ws_active.get(turn_id)
+    if entry is not None:
+        if "channel" in entry:
+            return entry["channel"], entry.get("voice", True) is not False
+        return _CLIENT_CHANNEL.get(entry.get("sid"), ("", True))
+    with _hist_lock:
+        t = _find_turn(turn_id) or {}
+    return t.get("channel") or "", t.get("voice", True) is not False
 
 
 def _persona_names() -> tuple:
@@ -1381,7 +1419,7 @@ def _fill_deep_defaults(template: str, *,
     deep = scenes["deep"]
     daily_ctx = _pick_daily(deep["daily_context"].get(key, deep["daily_context"][fallback]), logical_day, key)
     # 他不在身边、消息从 Discord/Telegram 来的轮次：她在手机上看消息的场景（text_scene）；否则在家的场景
-    scene_table = (deep.get("text_scene") or {}) if _CURRENT_CHANNEL else {}
+    scene_table = (deep.get("text_scene") or {}) if _turn_delivery()[0] else {}
     scene = scene_table.get(key) or deep["current_scene"].get(key, deep["current_scene"][fallback])
 
     if hour < SESSION_BOUNDARY_HOUR:
@@ -1389,6 +1427,11 @@ def _fill_deep_defaults(template: str, *,
         weekday_note = f"{weekday}（或者说应该算是{actual_weekday}了，不知不觉熬过了12点，日期变成第二天了）"
     else:
         weekday_note = weekday
+    if _current_audience() != f_origin.OWNER:
+        # 她的钟只给他自己人中间的一轮（f_origin，D15）：公开频道里、和别人的私信里，prompt 里没有几点、星期几，
+        # 她就说不出他那边现在几点（他的时区）。今天的经历和此刻的场景也是按她的钟挑的（周末上午去了湖边、
+        # 房间的灯关了……），一样不给：经历空着，场景换成一句不带时间的 ROOM_SCENE。
+        time_str, daily_ctx, scene = "", "", ROOM_SCENE
     daily_ctx = daily_ctx.replace("{weekday}", weekday_note).replace("{weekday_yesterday}", weekday_yesterday)
 
     values = _static_context()
@@ -1429,10 +1472,18 @@ def _pending_mind_block() -> str:
         pending = _pending_think
     if not pending:
         return ""
-    # 登记时带着喊【想想】的那一轮（trigger_thinking_async）；只给看得到那一轮的 prompt（f_origin）
+    # 登记时带着喊【想想】的那一轮（trigger_thinking_async）；只给同一个 audience 的 prompt（f_origin）：
+    # 公开频道里那一轮的心事不进他这边的 prompt，他的也不进别处的。
     text, source = pending if isinstance(pending, tuple) else (pending, None)
     viewer = _current_audience()
-    if viewer != f_origin.OWNER and (viewer == f_origin.UNKNOWN or _turn_audience(source) != viewer):
+    if viewer == f_origin.OWNER:
+        # a thought of a turn still in her history only if that turn is his company's (one whose origin could not be
+        # read is nobody's); one whose turn is gone (pruned, forgotten) is shown as before
+        with _hist_lock:
+            came_from = _find_turn(source) if source is not None else None
+        if came_from is not None and f_origin.audience(came_from) != f_origin.OWNER:
+            return ""
+    elif viewer == f_origin.UNKNOWN or _turn_audience(source) != viewer:
         return ""
     return _pending_mind_instruction(text)
 
@@ -1457,7 +1508,8 @@ def _tidy_dynamic(text: str) -> str:
 
 def _voice_reply_note() -> str:
     """VOICE_REPLY_NOTE when this turn's reply will be spoken (the stage with her voice on), else ""."""
-    return VOICE_REPLY_NOTE if not _CURRENT_CHANNEL and _CURRENT_VOICE else ""
+    channel, voice = _turn_delivery()
+    return VOICE_REPLY_NOTE if not channel and voice else ""
 
 
 def build_messages(user_message: str, blurted_reply: str = None, reply_lang: str = None,
@@ -1509,7 +1561,7 @@ def build_messages(user_message: str, blurted_reply: str = None, reply_lang: str
         "pending_mind": _pending_mind_block(),
         "blurt_block": blurt_block,
         "say_marker": DEEP_TEMPLATE_SAY_MARKER_BLURT if has_blurt else DEEP_TEMPLATE_SAY_MARKER,
-        "deep_instruction": (CHAT_SPEECH_RULE if _CURRENT_CHANNEL else "") + instruction,
+        "deep_instruction": (CHAT_SPEECH_RULE if _turn_delivery()[0] else "") + instruction,
         "language_line": language_line,
     }
     history = build_deep_history()
@@ -1678,7 +1730,8 @@ def build_thinking_history() -> str:
             continue
         key = ("id", e["after_turn_id"]) if e.get("after_turn_id") else ("num", e.get("after_turn_num"))
         by_turn.setdefault(key, []).append(e)
-    if not turns and not entries:
+    if not turns:
+        # 记录都挂在某一轮下面：一轮都没有（刚装好，或只有别处的轮次，recent_for 不给），就没什么可写的
         return "（还没有对话。）"
     blocks = []
     # R19 / TELEMETRY_SPEC §3：「她心里」只留给窗口里最近 HISTORY_THOUGHT_TURNS 轮。
@@ -1831,10 +1884,15 @@ def run_thinking_once(deep_request: str = "", on_guidance=None,
     提示/计划/开口（analysis 为空）。整段跑完后返回完整记录（含 analysis）。
 
     target_turn_id：把「提示/计划」挂到指定轮次（即出【想想】那一轮）。后台异步跑时
-    必须显式指定，否则会错挂到跑完时恰好最新的那轮。不给（空闲节奏）则挂到当前最后一轮。
+    必须显式指定，否则会错挂到跑完时恰好最新的那轮。不给（空闲节奏）则挂到开始时他自己人中间最近的那一轮
+    （f_origin：公开频道里、和别人私信里的一轮不是他这边的节奏）；一轮都没有就不挂，她照样可以先开口。
     """
+    if target_turn_id is None:
+        with _hist_lock:
+            own = next((t for t in reversed(CONVERSATION_HISTORY) if f_origin.audience(t) == f_origin.OWNER), None)
+        idle_anchor = (own or {}).get("turn_id")
     # 思考层也要知道她手边的工具、哪个联系不上、眼下有没有事在办（第三人称版），不然"开口"会替她编结果。
-    audience = _turn_audience(target_turn_id or next(reversed(CONVERSATION_HISTORY), {}).get("turn_id"))
+    audience = _turn_audience(target_turn_id if target_turn_id is not None else idle_anchor)
     parts = _with_capabilities(build_thinking_messages(deep_request), voice="third", audience=audience)
     parts["conv_id"] = "hane-thinking"   # xAI 缓存：思考层 pin 到同一 server（非 xai provider 忽略）
     model_config = AVAILABLE_MODELS[DEFAULT_THINKING_MODEL]
@@ -1880,7 +1938,7 @@ def run_thinking_once(deep_request: str = "", on_guidance=None,
                     after_turn_num = t.get("turn_num", 0)
                     break
         else:
-            last = CONVERSATION_HISTORY[-1] if CONVERSATION_HISTORY else None
+            last = _find_turn(idle_anchor) if idle_anchor else None
             after_turn_num = last.get("turn_num", 0) if last else 0
             after_turn_id = last.get("turn_id") if last else None
 
@@ -1949,6 +2007,10 @@ def _maybe_fire_open(open_content: str):
         busy = bool(_ws_active)
     if busy:
         print("[Hane] speaking first: a reply is being written: skipped this time")
+        return False
+    if _her_line_waits(sid):
+        # her turn would remove that unprotected turn of another client, whose lines may be on their way out
+        print("[Hane] speaking first: a reply of another client is not protected yet: skipped this time")
         return False
     cue = _wrap_open_cue(open_content)
     tid = _start_open_gen(sid, cue, DEFAULT_SURFACE_MODEL, DEFAULT_DEEP_MODEL)
@@ -2679,7 +2741,7 @@ def clear_memory():
 #   ← client "message"   {text, turn_id?, my_partial?}
 #       处理：
 #         1. 若 my_partial 非空，说明这是一次打断产生的消息：
-#            - 找到最近的 protected turn（上一轮被打断的那轮）；
+#            - 找到这个客户端自己最近的 protected turn（上一轮被打断的那轮）；
 #              如果它还在跑生成就取消并保存 partial；
 #              首次进入打断状态时给它打 interrupted=true。
 #            - 把 user 字段合成为（INTERRUPT_MARKER 开头的内部格式）
@@ -2687,11 +2749,12 @@ def clear_memory():
 #              （my_partial 只需是打断瞬间的最后几个字，用来定位打断点；
 #               完整已播出内容已由上一轮 turn 的 surface_partial / deep_partial 保留）
 #            否则 user 字段就是 text 本身。
-#         2. 从历史末尾删掉所有未保护的 turn（顺便取消它们在跑的生成）。
+#         2. 从历史末尾删掉所有未保护的 turn（顺便取消它们在跑的生成）。带 channel 的消息（messengers）
+#            碰上别的客户端还没受保护的一轮时什么都不删、不建，只回 busy（_turn_in_the_way）。
 #         3. 用干净原话 text 算本轮回话语种 reply_lang（B6/B7），新建一条 User turn（未保护），开流式生成。
 #       模型搭配后端固定（DEFAULT_SURFACE_MODEL / DEFAULT_DEEP_MODEL），前端不选。
 #   ← client "protect"   {}
-#       处理：TTS 开播后前端调用，给最近的 turn 打 protected=True。
+#       处理：TTS 开播后前端调用，给这个客户端自己、历史里还在的最近一轮打 protected=True。
 #
 # → server 事件（按时序；每条都带 turn_id，客户端可据此绑 UI）：
 #   begin          {turn_id, proactive, continuation, reply_lang, reply_lang_reason}  ── 一次新生成的开始
@@ -2701,15 +2764,118 @@ def clear_memory():
 #   deep_done      {turn_id, speech, thought, segments, raw}  ── 可选；segments = [{text, tone}]
 #   error          {turn_id, message}                     ── 出错；后端会紧跟一个 end
 #   end            {turn_id}                              ── 正常结束 或 出错后
-#                  被前端取消（无下一条消息/无 protect）时不会发 end —— 取消源自前端，自己知道
+#                  被取消（下一条消息、她自己开口）时不会发 end，只给这一轮的客户端发 dropped
+#   dropped        {turn_id}                              ── 这一轮还在生成、没受保护就被清掉了；之后什么都没有
+#                  （已经发过 end、protect 还没到就被清掉的一轮什么都收不到）
+#   busy           {turn_id}                              ── 带 channel 的消息什么都没建，过一会儿再发
+#                                                            （消息没带 turn_id 时是 {}）
 #
 # turn_id：客户端提供就复用，未提供时后端自动 uuid4。既作内部取消流水线索引，
 #         也作事件关联 ID 回传。
 
 _ws_active_lock = threading.Lock()
 _ws_active: dict = {}  # turn_id → {"cancel": threading.Event, "reason": str | None}
-# 最近活跃客户端 sid：开口（主动发声）需要知道把这一轮推给谁。连接/发消息时更新。
+# 最近活跃客户端 sid：开口（主动发声）需要知道把这一轮推给谁。连接 / 他自己人中间的一条消息时更新
+# （公开频道里、和别人的私信里的消息不动它：她下一句主动的话还是发给他在的地方）。
 _LAST_SID: str | None = None
+# 每一轮是哪个客户端起的（舞台 / messengers）：在跑的看 _ws_active 条目的 sid，跑完的记在这里
+# turn_id -> {"sid", "ended"}（_turn_ended，只在内存里、只留最近 TURN_CLIENTS_MAX 轮）。protect 只保护
+# 调用者自己最近的一轮；一条 messengers 消息不删别的客户端还没受保护的一轮（_turn_in_the_way）。
+_TURN_CLIENTS: dict = {}
+TURN_CLIENTS_MAX = 256
+# 舞台的一轮写完后 protect 还在路上的那一小段（发声端在 end 时立刻 protect）：这段时间里它还挡着 messengers 的消息。
+PROTECT_GRACE_S = 10.0
+# 舞台在她的第一个声音出来时 protect，最晚到 tts_first_audio_timeout_ms（Setup 里最多 60 秒）：一轮的声音还没放出来
+# （_voice_pending）的时候，写完后这么久之内都挡着 messengers 的消息，免得慢的语音机器上他在家里的那一轮被清掉。
+# 页面中途关了、speech_done 永远不来的，过了这段就不再挡。
+VOICE_PROTECT_MAX_S = 65.0
+# 她自己起的一轮（开口、工具结果的转述）也会清掉末尾没受保护的轮次。别的客户端刚写完、protect 还没来的一轮，
+# 这么久之内挡着她（_her_line_waits）：要检查的公开频道里，messengers 要等发出前的检查过了、话发出去了才 protect。
+# 那个检查一轮最多 60 秒（messengers/service.py POST_CHECK_MAX_S，过了就不发），再加发到 Discord 的时间。
+# 过了这段还没 protect 的，多半是没发出去，照旧清掉。
+HER_LINE_GRACE_S = 75.0
+
+
+def _turn_ended(turn_id: str, entry: dict) -> None:
+    """一轮生成收尾（完成、出错或被取消）：记下它是哪个客户端的、给谁看的、什么时候结束的（protect、清理和
+    speech_done 时要问：这一轮可能已经不在历史里了）。"""
+    with _ws_active_lock:
+        _TURN_CLIENTS[turn_id] = {"sid": entry.get("sid"), "ended": _time.monotonic(),
+                                  "audience": entry.get("audience") or f_origin.OWNER}
+        while len(_TURN_CLIENTS) > TURN_CLIENTS_MAX:
+            _TURN_CLIENTS.pop(next(iter(_TURN_CLIENTS)))
+
+
+# Turn ids of messages from a text channel that were answered "busy" (_start_message_gen). The messengers send such a
+# message again under the same id at growing gaps while it waits; the console says it once per message.
+_BUSY_SAID: dict = {}
+
+
+def _first_busy(turn_id) -> bool:
+    """True the first time a message is answered busy, and for every one that carries no turn id."""
+    if not turn_id:
+        return True
+    with _ws_active_lock:
+        if turn_id in _BUSY_SAID:
+            return False
+        _BUSY_SAID[turn_id] = None
+        while len(_BUSY_SAID) > TURN_CLIENTS_MAX:
+            _BUSY_SAID.pop(next(iter(_BUSY_SAID)))
+        return True
+
+
+def _turn_clients() -> tuple:
+    """({在跑的 turn_id: sid}, {跑完的 turn_id: {"sid", "ended"}})，一次快照。"""
+    with _ws_active_lock:
+        running = {tid: e.get("sid") for tid, e in _ws_active.items()
+                   if e.get("cancel") is None or not e["cancel"].is_set()}
+        return running, dict(_TURN_CLIENTS)
+
+
+def _turn_in_the_way(sid: str, audience: str, grace: float | None = None) -> str | None:
+    """一条 messengers 的消息（它带 channel）要建新的一轮之前：历史末尾那些还没受保护的轮次里，有没有它不能删的。
+    不能删的是：别的客户端（舞台）还在写的一轮，或刚写完、protect 还在路上的一轮（grace，默认 PROTECT_GRACE_S；
+    声音还没放出来的舞台那一轮，写完后 VOICE_PROTECT_MAX_S 之内都算：舞台最晚在第一个声音的超时之后才 protect）；
+    以及这条消息不是他自己人中间的话时，他自己人中间还在写的一轮（同一个客户端上她正要发给他的那句也算）。
+    返回挡路那一轮的 id（这条消息得到 busy，什么都不建）；没有就是 None，末尾那些照旧清掉。"""
+    grace = PROTECT_GRACE_S if grace is None else grace
+    running, ended = _turn_clients()
+    with _idle_state_lock:
+        voices = set(_voice_pending)
+    now = _time.monotonic()
+    with _hist_lock:
+        for t in reversed(CONVERSATION_HISTORY):
+            if t.get("protected"):
+                break
+            tid = t.get("turn_id")
+            if tid in running:
+                if running[tid] != sid or (audience != f_origin.OWNER and f_origin.audience(t) == f_origin.OWNER):
+                    return tid
+            elif tid in ended and ended[tid]["sid"] != sid:
+                since = now - ended[tid]["ended"]
+                if since < grace or (tid in voices and since < VOICE_PROTECT_MAX_S):
+                    return tid
+    return None
+
+
+def _her_line_waits(sid: str | None) -> str | None:
+    """她自己要对 sid 这个客户端开口（空闲时先开口、工具结果的转述：都是他自己人中间的一轮）之前：末尾没受保护的
+    轮次里有没有别的客户端还在写、或刚写完还没 protect 的一轮（HER_LINE_GRACE_S）。有就返回它的 id，她这次先不说
+    （f_tools 的转述留到下一拍）：她这一轮一建，就会把那一轮从历史里清掉，而那一轮的话也许正要发出去。"""
+    return _turn_in_the_way(sid, f_origin.OWNER, HER_LINE_GRACE_S)
+
+
+def _client_turn(sid: str | None, clients: tuple, protected: bool | None = None) -> dict | None:
+    """这个客户端起的最近一轮（protected 给了就只找受 / 不受保护的）。sid=None：不管是谁起的，最近一轮。
+    clients：先在锁外取好的 _turn_clients() 快照；调用者持有 _hist_lock。"""
+    running, ended = clients
+    for t in reversed(CONVERSATION_HISTORY):
+        if protected is not None and bool(t.get("protected")) != protected:
+            continue
+        tid = t.get("turn_id")
+        if sid is None or running.get(tid, (ended.get(tid) or {}).get("sid")) == sid:
+            return t
+    return None
 
 # ── 空闲节奏：对方一段时间没接话，就借「深层→思考层」通道戳一下，让思考层决定
 #    是直接开口续话、还是铺个新话题再开口；结果照常走思考层的「开口」快通道。
@@ -2742,9 +2908,12 @@ IDLE_DEEP_REQUEST = (
 _IDLE_SPANS = {30: "三十秒", 90: "一分半钟"}
 
 
-def _mark_activity():
-    """有活动（对方说话 / 她说完一轮）就重置静默计时，解除本段触发锁。"""
+def _mark_activity(audience: str = f_origin.OWNER):
+    """有活动（对方说话 / 她说完一轮）就重置静默计时，解除本段触发锁。只算他自己人中间的一轮
+    （f_origin）：她在公开频道里、和别人私信里写完一轮，不是他这边的对话，不动他的静默计时。"""
     global _last_activity_ts, _idle_fired
+    if audience != f_origin.OWNER:
+        return
     with _idle_state_lock:
         _last_activity_ts = _time.monotonic()
         _idle_fired = False
@@ -2764,7 +2933,7 @@ def _idle_deep_request(seconds) -> str:
 
 def _voice_started(turn_id):
     """A stage turn begins (her text, then her voice): the silence clock waits for its speech_done."""
-    if turn_id and not _CURRENT_CHANNEL:      # a text channel's reply is delivered when its text ends
+    if turn_id and not _turn_delivery(turn_id)[0]:      # a text channel's reply is delivered when its text ends
         with _idle_state_lock:
             _voice_pending[turn_id] = _time.monotonic()
 
@@ -2778,7 +2947,23 @@ def _voice_dropped(turn_id):
 def _voice_stopped(turn_id=None):
     """Her voice stopped: speech_done for turn_id, or None when whatever she was saying was cut off (a new message,
     Unlock, the page went away). That turn and every earlier one not generating anymore are over; the silence clock
-    starts now."""
+    starts now. The speech_done of a turn outside his company (f_origin: a reply delivered in a public place or to
+    someone else) changes neither: her voice at home and his silence are not that turn's, also when that turn is
+    already gone from her history."""
+    if turn_id:
+        with _hist_lock:
+            done = _find_turn(turn_id)
+        if done is not None:
+            audience = f_origin.audience(done)
+        else:
+            # gone from her history (a later message removed it unprotected) while its client still reports what it
+            # delivered: whose turn it was is kept in _TURN_CLIENTS. An id the brain has no record of at all (it
+            # restarted since) counts as the stage's, as every speech_done did before.
+            with _ws_active_lock:
+                known = _ws_active.get(turn_id) or _TURN_CLIENTS.get(turn_id)
+            audience = (known or {}).get("audience") or f_origin.OWNER
+        if audience != f_origin.OWNER:
+            return
     with _ws_active_lock:
         generating = set(_ws_active)
     with _idle_state_lock:
@@ -2799,9 +2984,13 @@ def _idle_check_and_arm() -> bool:
     with _ws_active_lock:
         if _ws_active:                  # 她正在说 / 正在生成，不算静默
             return False
+    if _her_line_waits(_LAST_SID):      # 别的客户端刚写完的一轮还没 protect：她先不开口，这段静默留着下次再数
+        return False
     with _hist_lock:
         unanswered = 0
         for t in reversed(CONVERSATION_HISTORY):
+            if f_origin.audience(t) != f_origin.OWNER:
+                continue                # a turn in a public place or with someone else is not his answer
             if not t.get("open_cue"):
                 break
             unanswered += 1
@@ -2874,14 +3063,17 @@ def _prune_unprotected():
     return len(removed_ids)
 
 
-def _protect_latest() -> bool:
-    """把最近一条 turn 标为 protected。"""
+def _protect_latest(sid: str | None = None):
+    """把 sid 这个客户端起的最近一轮标为 protected（ws_protect 传调用者的 sid）：舞台的 protect 保护舞台那一轮，
+    哪怕最新的一轮是 messengers 在公开频道里正在写的那一轮。sid=None：不管是谁起的，最近一轮。
+    返回被保护（或本来就受保护）的那一轮的 turn_id；没有就是 None。"""
+    clients = _turn_clients() if sid is not None else ({}, {})
     with _hist_lock:
-        if not CONVERSATION_HISTORY:
-            return False
-        t = CONVERSATION_HISTORY[-1]
+        t = _client_turn(sid, clients)
+        if t is None:
+            return None
         if t.get("protected"):
-            return True
+            return t.get("turn_id")
         t["protected"] = True
         tid = t.get("turn_id")
         has_pending = bool(t.get("pending_think"))
@@ -2890,7 +3082,7 @@ def _protect_latest() -> bool:
     # 这一轮深层喊过【想想】但当时没起思考层（等保护）：现在受保护了，触发慢通道。
     if has_pending:
         _fire_pending_think(tid)
-    return True
+    return tid
 
 
 def _with_round_context(parts: dict, context: str) -> dict:
@@ -2960,8 +3152,11 @@ def _last_user_turn(exclude_turn_id: str = None, within_s: float = 600):
     now = datetime.now(LOCAL_TZ).replace(tzinfo=None)
     with _hist_lock:
         for t in reversed(CONVERSATION_HISTORY):
-            # 只有他自己人中间说的话能交办事情（f_origin）：公开频道里陌生人的话不算。
-            if t.get("turn_id") == exclude_turn_id or f_origin.audience(t) != f_origin.OWNER:
+            # 只有他本人在他自己人中间说的话能交办事情（f_origin）：公开频道里陌生人的话不算，他允许的朋友、
+            # bot 在他那里说的话也不算。没有 origin 的一轮就是他的，照旧。这要靠 messengers 还不知道谁是他时
+            # 一律不发 origin（messengers/service.py DiscordChat.origin，F01）：发了 owner:false，就当不是他。
+            if (t.get("turn_id") == exclude_turn_id or f_origin.audience(t) != f_origin.OWNER
+                    or not f_origin.by_owner(t)):
                 continue
             text = (t.get("f_user_text") or t.get("user") or "").strip()
             if not text:
@@ -2986,6 +3181,12 @@ def _tools_after_turn(turn_id: str, user_text: str, surface_reply: str, deep_par
     hook = globals().get("F_TOOLS_AFTER_TURN")
     if hook is None or _turn_audience(turn_id) != f_origin.OWNER:
         return
+    with _hist_lock:
+        said_by_him = f_origin.by_owner(_find_turn(turn_id))
+    if not said_by_him:
+        # 他自己人中间、却不是他本人说的一轮（他允许的朋友）：书记员不替别人交办。messengers 要在知道谁是他之后
+        # 才这样标、不知道时不发 origin（F01）；标了 owner:false 的一轮这里一律当不是他的。
+        return
     source_turn_id = None
     if proactive_cue:
         if not (entry or {}).get("open_cue"):
@@ -3005,13 +3206,14 @@ def _tools_after_turn(turn_id: str, user_text: str, surface_reply: str, deep_par
         print(f"[tools] after-turn hook failed: {error}")
 
 
-def _prev_reply_lang(exclude_turn_id: str = None):
+def _prev_reply_lang(exclude_turn_id: str = None, audience: str = f_origin.OWNER):
     """B7：上一轮（已受保护）的回话语种，给太短/听不出语种的这一轮沿用。
     跳过「明确要求换语种」（switch）的那一轮——换语种只管一轮。
-    旧记录没有 reply_lang 时，按那一轮的原话现判一次。"""
+    旧记录没有 reply_lang 时，按那一轮的原话现判一次。
+    只在同一个 audience（f_origin）里沿用：公开频道里有人写日语，不会让他下一句短话也用日语回。"""
     with _hist_lock:
         for t in reversed(CONVERSATION_HISTORY):
-            if t.get("turn_id") == exclude_turn_id or not t.get("protected"):
+            if t.get("turn_id") == exclude_turn_id or not t.get("protected") or f_origin.audience(t) != audience:
                 continue
             if t.get("reply_lang_reason") == "switch":
                 continue
@@ -3087,8 +3289,13 @@ def _ws_run_generation(sid: str, turn_id: str, text: str,
 
     def _run_deep(deep_parts: dict, blurt, help_reason: str) -> bool:
         """流式跑深层：deep_chunk → deep_done（带 segments）→ 入历史 → 【想想】暂存。
-        被取消返回 False（调用方负责 _handle_cancel）。"""
+        被取消返回 False（调用方负责 _handle_cancel）。
+        A turn she starts herself, with the repeat filter on (config/build_f.json repeat_filter), is checked
+        against what she said in her last turns: her voice speaks what arrives, so it is held only until its
+        opening is known not to repeat them (po_contract.opening_repeats), then it streams as any turn does. One
+        whose opening repeats them is held to its end and posted without the repeat, or not at all (unrepeated)."""
         nonlocal deep_full
+        global _idle_held
         # 工具层（f_tools）不再在深层之前跑任何东西：她先说话，说完之后书记员再交办（_tools_after_turn）。
         # 这里只把 [你手边的工具] 清单插进 prompt，让她知道自己能做什么。
         round_context = entry.get("context", "")
@@ -3096,21 +3303,27 @@ def _ws_run_generation(sid: str, turn_id: str, text: str,
         deep_parts = _with_round_context(deep_parts, round_context)
         deep_parts = _with_capabilities(deep_parts, audience=_turn_audience(turn_id))
         deep_parts["conv_id"] = sid
+        said_lately = _unrepeated(turn_id) if open_cue and po_contract.repeat_filter_on() else []
+        opening = None if said_lately else False      # False: it streams; True: held to its end; None: not known yet
         for chunk in _pick_stream(deep_parts, deep_model_config):
             if cancel.is_set():
                 return False
             deep_full += chunk
-            if not open_cue:              # her voice speaks what arrives, so a line she starts waits for the repeat check
+            if opening is None:
+                opening = po_contract.opening_repeats(deep_full, said_lately)
+                if opening is False:
+                    _emit("deep_chunk", {"text": deep_full})     # what was held, at once
+            elif opening is False:
                 _emit("deep_chunk", {"text": chunk})
         if cancel.is_set():
             return False
-        if open_cue:
-            said, rest = _unrepeated(turn_id, deep_full)
+        held = opening is not False
+        if held:
+            said, rest = po_contract.unrepeated(deep_full, said_lately)
             if said is not None:
                 print(f"[Hane] speaking first: turn {turn_id} repeats what she said in her last turns: "
                       + (f"posting only the new part ({len(rest)} chars)" if rest else "not posted"))
                 if not rest:
-                    global _idle_held
                     _idle_held = True
                     entry["repeat"] = True
                     return False
@@ -3120,7 +3333,7 @@ def _ws_run_generation(sid: str, turn_id: str, text: str,
                     if t is not None:
                         t["said_before"] = said
         deep = parse_response(deep_full, blurt=blurt)[0]
-        if open_cue:
+        if held:
             _emit("deep_chunk", {"text": deep_full if blurt is None else
                                  "".join(f'[{s["tone"]}]"{s["text"]}"\n' for s in deep["segments"])})
         entry["deep_parsed"] = deep   # 给说完之后的书记员（_tools_after_turn）看她说出口的话
@@ -3252,26 +3465,26 @@ def _ws_run_generation(sid: str, turn_id: str, text: str,
             discard_turn(turn_id)
             _emit("end")
     finally:
+        _turn_ended(turn_id, entry)     # whose turn it was stays known (protect, the prune of a later message)
         with _ws_active_lock:
             _ws_active.pop(turn_id, None)
         if not entry.get("_spoke"):
             _voice_dropped(turn_id)     # cancelled or failed: nothing of it will play
         # 一轮生成收尾（含她主动开口）→ 重置静默计时；她的声音还在播的话，要等 speech_done 才开始数（_voice_stopped）。
-        _mark_activity()
+        # 只算他自己人中间的一轮（公开频道里、和别人私信里的一轮不动他的静默计时）。
+        _mark_activity(entry.get("audience", f_origin.OWNER))
 
 
-def _handle_first_interrupt_if_needed() -> None:
+def _handle_first_interrupt_if_needed(sid: str | None = None) -> None:
     """打断后第一条消息到达时调用。
     找到最近的 protected turn（上一轮被打断的那轮），同步标记 interrupted；
     若它的生成还在跑，给它发 interrupt 取消，后台线程会把 partial 存下来。
     再次调用时（同一打断状态下的后续短停顿消息）会因为 interrupted 已置而直接跳过。
+    sid：发来这条消息的客户端。被打断的是它自己的那一轮（舞台上他打断她），不是别的客户端刚写完的一轮。
     """
+    clients = _turn_clients() if sid is not None else ({}, {})
     with _hist_lock:
-        prot = None
-        for t in reversed(CONVERSATION_HISTORY):
-            if t.get("protected"):
-                prot = t
-                break
+        prot = _client_turn(sid, clients, protected=True)
         if prot is None or prot.get("interrupted"):
             return
         prot["interrupted"] = True
@@ -3330,23 +3543,38 @@ def _await_commit(entry: dict, cancel, poll: float = 0.05) -> bool:
 def _start_message_gen(sid: str, text: str, my_partial: str,
                        model_key: str, deep_model_key: str,
                        turn_id: str | None = None, context: str = "", speculative: bool = False,
-                       origin: dict | None = None):
+                       origin: dict | None = None, channel: str = "", voice: bool = True):
     """处理 my_partial（如有）→ 清未保护 turn → 新建 User turn → 开生成。
 
     turn_id 若由客户端提供则复用作为内部 id；未提供时后端生成一个 UUID。
+    channel / voice：这条消息从哪来（ws_message）："" 是舞台，"discord"/"telegram" 是 messengers。
+    一条消息从不删掉别的客户端起的一轮：messengers 的消息（带 channel）碰上末尾舞台还没受保护的一轮
+    （或这条不是他自己人中间的话、末尾却是他自己人中间还在写的一轮），什么都不建，只回 busy {turn_id}，
+    messengers 过一会儿再发（_turn_in_the_way）。舞台的消息照旧清掉末尾所有没受保护的轮次（他在说话：
+    messengers 那边在写的一轮收到 dropped）。返回新一轮的 turn_id；busy 时是 None。
     """
     global _idle_held
-    _idle_held = False      # he wrote: she may speak first again after the next silence
+    audience = (origin or {}).get("audience") or f_origin.OWNER
+    if channel:
+        holder = _turn_in_the_way(sid, audience)
+        if holder is not None:
+            if _first_busy(turn_id):
+                print(f"[Hane] a message from a text channel waits: turn {holder} of her conversation is not protected "
+                      "yet (said once per message)")
+            socketio.emit("busy", {"turn_id": turn_id} if turn_id else {}, to=sid)
+            return None
+    if audience == f_origin.OWNER:
+        _idle_held = False      # he wrote: she may speak first again after the next silence
     if my_partial:
-        _handle_first_interrupt_if_needed()
+        _handle_first_interrupt_if_needed(sid)
         user_field = INTERRUPT_MARKER + f'When I was saying "{my_partial}", they cut in: "{text}"'
     else:
         user_field = text
 
     _prune_unprotected()
     # B6/B7：这一轮她说出口的话用什么语种。用干净原话判断（打断包装之前）；太短/没字母/
-    # 混合就沿用上一轮；明确要求换语种（switch）只管这一轮。
-    reply_lang, reply_lang_reason = po_contract.reply_lang(text, _prev_reply_lang())
+    # 混合就沿用上一轮（同一个 audience 里的上一轮）；明确要求换语种（switch）只管这一轮。
+    reply_lang, reply_lang_reason = po_contract.reply_lang(text, _prev_reply_lang(audience=audience))
     turn_id = turn_id or str(uuid.uuid4())
     turn = create_turn(turn_id, user_field, origin)
     with _hist_lock:
@@ -3355,9 +3583,14 @@ def _start_message_gen(sid: str, text: str, my_partial: str,
         turn["reply_lang_reason"] = reply_lang_reason
         if context:
             turn["context_inject"] = context
+        if channel:
+            turn["channel"] = channel
+        if not voice:
+            turn["voice"] = False
     _save_history()
     entry = {"cancel": threading.Event(), "reason": None, "sid": sid, "context": context,
-             "speculative": bool(speculative), "committed": threading.Event()}
+             "speculative": bool(speculative), "committed": threading.Event(),
+             "channel": channel, "voice": bool(voice), "audience": audience}
     if not speculative:
         entry["committed"].set()
     with _ws_active_lock:
@@ -3366,6 +3599,7 @@ def _start_message_gen(sid: str, text: str, my_partial: str,
         _ws_run_generation, sid, turn_id, user_field,
         model_key, deep_model_key, entry,
     )
+    return turn_id
 
 
 def _start_open_gen(sid: str, cue: str,
@@ -3517,16 +3751,24 @@ def ws_disconnect():
 
 @socketio.on("message")
 def ws_message(data):
-    global _LAST_SID, _CURRENT_CHANNEL, _CURRENT_VOICE
+    global _LAST_SID
     sid = request.sid
-    _LAST_SID = sid
     data = data or {}
-    # he talks: whatever she was still saying is over (or cut off), and the silence clock restarts
-    _voice_stopped(None)
-    # 舞台（语音/打字）不带 channel → 他在家；messengers 带 "discord"/"telegram" → 她在手机上看文字
-    _CURRENT_CHANNEL = str(data.get("channel") or "").strip().lower()
+    origin = f_origin.parse(data.get("origin"))
+    # 舞台（语音/打字）不带 channel → 他在家；messengers 带 "discord"/"telegram" → 她在手机上看文字。
+    # 这两样跟着这一轮走（_turn_delivery），不是全局的：别的客户端的消息改不了正在拼的那一轮。
+    channel = str(data.get("channel") or "").strip().lower()
     # the page with her voice off sends "voice": false — her reply is read, so it keeps the long form
-    _CURRENT_VOICE = data.get("voice") is not False
+    voice = data.get("voice") is not False
+    if f_origin.audience({"origin": origin}) == f_origin.OWNER:
+        # 他自己人中间的一条消息：她下一句主动的话发到这里，按他在这里说话的方式写
+        _LAST_SID = sid
+        _CLIENT_CHANNEL[sid] = (channel, voice)
+        while len(_CLIENT_CHANNEL) > 64:
+            _CLIENT_CHANNEL.pop(next(iter(_CLIENT_CHANNEL)))
+        # he talks: whatever she was still saying is over (or cut off), and the silence clock restarts
+        _voice_stopped(None)
+    # 公开频道里、和别人私信里的一条消息：他的「最近客户端」、静默计时和重复停顿都不动（f_origin）
     text = (data.get("text") or "").strip()
     turn_id = (data.get("turn_id") or "").strip() or None
     if not text:
@@ -3542,7 +3784,7 @@ def ws_message(data):
         DEFAULT_SURFACE_MODEL, DEFAULT_DEEP_MODEL,
         turn_id=turn_id, context=str(data.get("context") or ""),
         speculative=bool(data.get("speculative")),
-        origin=f_origin.parse(data.get("origin")),
+        origin=origin, channel=channel, voice=voice,
     )
 
 
@@ -3569,10 +3811,10 @@ def ws_inject(data):
 
 @socketio.on("protect")
 def ws_protect(_data=None):
-    """TTS 开播时调用。把最近一条 turn 标为 protected。
+    """TTS 开播时调用。把调用者自己起的最近一轮标为 protected（别的客户端那时正在写的一轮不算）。
     返回值用于 Socket.IO ACK，便于客户端用 call() 同步等待。"""
     sid = request.sid
-    ok = _protect_latest()
+    ok = _protect_latest(sid)
     if not ok:
         socketio.emit("error", {"message": "无 turn 可保护"}, to=sid)
         return {"ok": False}
@@ -3593,9 +3835,14 @@ def ws_speech_done(data=None):
     return {"ok": True}
 
 
+# What this brain does that a client may depend on (GET /api/evo/health "features"). "origin": it reads each turn's
+# origin and keeps audiences apart (f_origin): the messengers open a public place only to a brain that says so.
+BRAIN_FEATURES = ("origin",)
+
+
 @app.route("/api/evo/health")
 def evo_health():
-    return jsonify({"app": APP_NAME, "component": "brain", "status": "ok"})
+    return jsonify({"app": APP_NAME, "component": "brain", "status": "ok", "features": list(BRAIN_FEATURES)})
 
 
 from f_bridge import install as _install_build_f

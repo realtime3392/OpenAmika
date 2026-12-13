@@ -234,10 +234,11 @@ class CandidateF(MemoryMethod):
         return "acct:" + str(who.get("id")) if who.get("id") else "event:" + str((event or {}).get("id"))
 
     def _visible(self, item, audience):
-        if audience == f_origin.OWNER:
-            return True
+        """Whether a turn in `audience` may recall this event or fact (f_origin.recallable): his company recalls
+        everything but what was said in a public place or by a bot in a room; any other audience only what was said
+        in it."""
         event = self.event_by_id.get(item["id"]) or self._event_of(item)
-        return f_origin.visible(event, audience)
+        return f_origin.recallable(event, audience)
 
     def _order(self, fact):
         return (max((_stamp(self.event_by_id[i].get("time")) for i in fact["source_ids"]), default=0),
@@ -328,10 +329,11 @@ class CandidateF(MemoryMethod):
         return "en" if str(lang or "").lower().startswith("en") else "zh"
 
     @staticmethod
-    def _when(value, now, lang):
+    def _when(value, now, lang, clock=True):
         text = str(value or "").strip()
-        # A bare date carries no clock time: never attach a time of day to it.
-        return when_phrase(text, now, lang, date_only=len(text) <= 10)
+        # A bare date carries no clock time: never attach a time of day to it. clock=False (a recall outside his
+        # company): no time of day either, her local clock stays his (decision D15).
+        return when_phrase(text, now, lang, date_only=len(text) <= 10 or not clock)
 
     @staticmethod
     def _quoted(text):
@@ -351,11 +353,11 @@ class CandidateF(MemoryMethod):
             return "（当时的情况，现在可能已经变了）" if zh else " (how it was then; it may have changed)"
         return ""
 
-    def _fact_lines(self, fact, now, user_name, lang):
+    def _fact_lines(self, fact, now, user_name, lang, clock=True):
         zh = lang == "zh"
         quotes = [q for q in fact.get("quotes") or [] if isinstance(q, dict)]
         first = self.event_by_id.get(quotes[0].get("source_id")) if quotes else None
-        when = self._when(first.get("time") if first else fact.get("date"), now, lang)
+        when = self._when(first.get("time") if first else fact.get("date"), now, lang, clock)
         sep = "、" if zh else ", "
         heard = [self._quoted(q.get("quote")) for q in quotes if q.get("speaker") == "user"]
         mine = [self._quoted(q.get("quote")) for q in quotes if q.get("speaker") == "assistant"]
@@ -386,7 +388,8 @@ class CandidateF(MemoryMethod):
         # Chronological, so a corrected claim is always followed by its correction.
         facts.sort(key=lambda item: (self._order(item), item["id"]))
         sources = list(dict.fromkeys(i for fact in facts for i in fact["source_ids"]))
-        lines = [line for fact in facts for line in self._fact_lines(fact, now, user_name, lang)]
+        clock = audience == f_origin.OWNER
+        lines = [line for fact in facts for line in self._fact_lines(fact, now, user_name, lang, clock)]
         return {"id": seed["id"], "member_ids": [f["id"] for f in facts],
                 "kind": "quoted_fact_evidence", "date": seed.get("date", ""),
                 "source_ids": sources, "text": "\n".join(lines)}
@@ -414,7 +417,8 @@ class CandidateF(MemoryMethod):
         event = self.event_by_id[event_item["id"]]
         zh = lang == "zh"
         marker = "[节选]" if zh else "[excerpt]"
-        when = self._when(event.get("time"), now, lang)
+        clock = audience == f_origin.OWNER
+        when = self._when(event.get("time"), now, lang, clock)
         name = f_origin.speaker_name(event, speaker_name("user", user_name, lang))
         # The internal interrupt marker never belongs in speech shown to the model.
         heard = _text(event.get("user")).lstrip("&")
@@ -443,7 +447,7 @@ class CandidateF(MemoryMethod):
         sources = [event["id"]]
         for ident in sorted(correction_ids, key=lambda i: (self._order(self._fact_by_id[i]), i)):
             fact = self._fact_by_id[ident]
-            lines.extend(self._fact_lines(fact, now, user_name, lang))
+            lines.extend(self._fact_lines(fact, now, user_name, lang, clock))
             sources.extend(fact["source_ids"])
         return dict(event_item, text="\n".join(lines), source_ids=list(dict.fromkeys(sources)),
                     member_ids=[event["id"], *sorted(correction_ids)])
@@ -507,8 +511,9 @@ class CandidateF(MemoryMethod):
         `packets` so the caller can render the same retrieval at a second budget.
         fact_packets / event_candidates: how many fact groups and original-event
         candidates are considered (TELEMETRY_SPEC §4; the live config sets 4 / 5).
-        audience: the audience of the turn that asks (f_origin). His company recalls everything; any other
-        audience recalls only what was said in that audience, and each speaker by their own name."""
+        audience: the audience of the turn that asks (f_origin). His company recalls everything but what was
+        said in a public place; any other audience recalls only what was said in that audience, and each speaker
+        by their own name."""
         if not isinstance(query, str):
             raise TypeError("query must be text")
         budget = max(0, int(budget_chars))
@@ -518,10 +523,8 @@ class CandidateF(MemoryMethod):
         excluded_ids = set(exclude_ids or ())
         self._query_vector = self._get_query_vector(query)
         historical = bool(_HISTORICAL.search(query))
-        fact_items, event_items = self.fact_items, self.event_items
-        if audience != f_origin.OWNER:
-            fact_items = [item for item in fact_items if self._visible(item, audience)]
-            event_items = [item for item in event_items if self._visible(item, audience)]
+        fact_items = [item for item in self.fact_items if self._visible(item, audience)]
+        event_items = [item for item in self.event_items if self._visible(item, audience)]
         fact_packets, seen = [], set()
         for fact, _ in self._rank(fact_items, query, hybrid=True) if fact_limit else ():
             if fact["id"] in seen:
@@ -562,6 +565,10 @@ class CandidateF(MemoryMethod):
             "unresolved_replacement_pairs": sum(map(len, self._ambiguous_replacements.values())) // 2,
             "person_alias_merges": 0,
             "render": {"style": "natural", "language": lang, "user_name": user_name},
+            # whether the rendered text holds words of someone who is not him (f_origin.by_owner): the memory
+            # header says what such a record means only then (f_bridge.framed)
+            "other_speakers": any(not f_origin.by_owner(self.event_by_id[i])
+                                  for i in rendered["source_ids"] if i in self.event_by_id),
         }}
 
     def embedding_items(self):

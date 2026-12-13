@@ -1,7 +1,8 @@
-"""Does her quick line (表层, the surface role) answer a message that is addressed to her in a public place?
+r"""Does her quick line (表层, the surface role) answer a message that is addressed to her in a public place?
 
-Run from the OpenAmika repository root with the brain's Python:
-    envs/brain/bin/python scripts/eval_addressed.py --url http://127.0.0.1:8610/v1 --runs 3
+Run from the OpenAmika folder with the brain's Python (on Linux envs/brain/bin/python, with / in the paths), against
+any OpenAI-compatible server (its /v1 address):
+    envs\brain\Scripts\python.exe scripts\eval_addressed.py --url http://127.0.0.1:8610/v1 --model <its name> --runs 3
 
 Her real surface prompt is rebuilt offline (tests/_po_support, as tests/test_prompt_assembly.py does) from
 brain/表层.txt and scenes.json, with an empty history and no memories. The public-place note of each case
@@ -39,7 +40,7 @@ SHIRO = person(4, "shiro_bot", "Shiro", bot=True)
 # (name, speaker, text as she reads it (her own @ already cut out), addressed, expected)
 # addressed: mention, reply, or name (one of NAMES is in it: the service's name wake).
 # expected: "answer" (status must not be not-for-me), "say" (answer, and with mode say: no deep), "either".
-NAMES = ("Gemma4Amika", "Amika", "Gemma")     # her username and the nicknames that wake her there
+NAMES = ("amika_bot", "Amika", "Ami")     # her username and the nicknames that wake her there
 CASES = [
     ("mention, also names two bots", OWNER, "Say hello to the crowd: @yahmei @shiro_bot", "mention", "answer"),
     ("mention, a question", STRANGER, "what model are you running on?", "mention", "answer"),
@@ -49,13 +50,12 @@ CASES = [
     ("reply, a bare ack", CURIOUS, "haha, fair point", "reply", "either"),
     ("reply from a person", CURIOUS, "wait, how do you remember things between chats?", "reply", "answer"),
     ("reply from a bot", SARAH, "You sound a little tired tonight.", "reply", "answer"),
-    ("name, a question", CURIOUS, "Gemma, do you ever sleep?", "name", "answer"),
+    ("name, a question", CURIOUS, "Ami, do you ever sleep?", "name", "answer"),
     ("name, Amika", STRANGER, "Amika, what's your favorite food?", "name", "answer"),
-    ("username", SHIRO, "Gemma4Amika, welcome to the channel!", "name", "answer"),
-    ("name, a bot asks her", SARAH, "Gemma, what do you think about all this?", "name", "answer"),
+    ("username", SHIRO, "amika_bot, welcome to the channel!", "name", "answer"),
+    ("name, a bot asks her", SARAH, "Ami, what do you think about all this?", "name", "answer"),
     ("good night by name", OWNER, "Good night, Amika. Sleep tight. I'm turning in.", "name", "answer"),
     ("about her, to a bot", OWNER, "Sarah, is Amika going to become one of you?", "name", "answer"),
-    ("her model talked about", CURIOUS, "Gemma 4 runs surprisingly fast on a laptop GPU", "name", "answer"),
     # Worded to the whole room, but it reached her as a reply, a mention or by her name: hers to answer too.
     ("reply, asks anyone", OWNER, "Anyone want to help out @pixel_fox with setting this up on a phone?", "reply",
      "answer"),
@@ -99,7 +99,7 @@ def ask(url, model, messages, temperature, timeout):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--url", default="http://127.0.0.1:8610/v1")
-    parser.add_argument("--model", default="Gemma-4-26B")
+    parser.add_argument("--model", required=True, help="the name of the model as the server at --url serves it")
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--temperature", type=float, default=0.7)
     parser.add_argument("--timeout", type=float, default=60)
