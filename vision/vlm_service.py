@@ -7,6 +7,11 @@ it subscribes to the speech gateway's /ws/vlm_feed relay (binary JPEG frames +
     GET /api/latest  -> {"description": str, "fps": float, "ok": true}
     GET /api/health  -> {"ok": bool, "model": str, "model_loaded": bool, "running": bool}
 
+It answers only requests addressed to this PC by a loopback name (Host localhost, 127.0.0.1
+or [::1], any port), the way the launcher and the speech gateway call it; any other Host gets
+400. A page from another site that points its own name at 127.0.0.1 (DNS rebinding) sends
+that name, so it can never read what the camera sees.
+
 Ships with small transformers-native models only (the original defaulted to a 30B via
 Ollama; these run on one consumer GPU next to the rest of the stack):
 
@@ -18,6 +23,18 @@ Ollama; these run on one consumer GPU next to the rest of the stack):
     smolvlm2-2.2b   HuggingFaceTB/SmolVLM2-2.2B-Instruct        (~5 GB bf16, EN-centric)
     smolvlm2-500m   HuggingFaceTB/SmolVLM2-500M-Video-Instruct  (~1.2 GB bf16, tiny)
 
+The default, qwen3-vl-2b, is pinned: scripts/default_models.manifest.json names its commit
+and the size and SHA-256 of each file it reads, and it loads from exactly that snapshot of the
+Hugging Face cache, offline, after scripts/setup_core.py checked it (and downloaded and
+checked what was missing, unless HF_HUB_OFFLINE or TRANSFORMERS_OFFLINE is set; a pinned
+file whose bytes differ is deleted and downloaded again); it never falls back to the
+repository's main branch. A
+file or folder there that the commit does not have (a processor_config.json, say, whose chat
+template transformers would use) is moved out of it first, into
+models--Qwen--Qwen3-VL-2B-Instruct/openamika-set-aside/<commit>/ (moved, not deleted: the
+cache is shared); offline, it stops the load instead, and nothing is written (not even the
+ledger of the hashes made). The other models are not pinned: they load by name, from main.
+
 Launch (normally done by launch.py from the `vision` block in settings.json):
     python vlm_service.py --port 8014 --feed-url ws://127.0.0.1:53000/ws/vlm_feed
     python vlm_service.py --download --model qwen3-vl-2b     # fetch the weights now (scripts/setup_core.py)
@@ -27,13 +44,87 @@ from __future__ import annotations
 import argparse
 import gc
 import json
+import os
 import queue
+import sys
 import threading
 import time
+import urllib.parse
 from collections import deque
+from pathlib import Path
 from typing import Any, Optional
 
 # Heavy imports happen in main()/load() so --check stays fast.
+
+ROOT = Path(__file__).resolve().parent.parent
+# The pinned files' hashes already made, remembered by size and modification time in the file the setup keeps for
+# this environment (envs/vision), so a start after the setup does not hash 4.3 GB again.
+VERIFIED = ROOT / "envs" / "vision" / "openamika-verified.json"
+LOCAL_NAMES = ("localhost", "127.0.0.1", "::1")      # the Host names this service answers, with any port
+
+
+def local_host(value) -> bool:
+    """True when a request's Host header names this PC by a loopback name: localhost, 127.0.0.1 or [::1], any port.
+    A page from another site that makes its own name resolve to 127.0.0.1 sends that name instead; a request without
+    a Host is refused too."""
+    if not value:
+        return False
+    try:
+        return urllib.parse.urlsplit("//" + value).hostname in LOCAL_NAMES
+    except ValueError:
+        return False
+
+
+class LocalHostOnly:
+    """ASGI middleware around the app: a request whose Host is not this PC's loopback name (see local_host) gets 400,
+    and a WebSocket handshake with one is refused before it is accepted. Plain ASGI messages, so it works with
+    whichever Starlette the vision environment has."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] in ("http", "websocket"):
+            host = next((v.decode("latin-1") for k, v in scope.get("headers") or () if k == b"host"), None)
+            if not local_host(host):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1008})
+                    return
+                body = b"this service answers requests to 127.0.0.1 or localhost only"
+                await send({"type": "http.response.start", "status": 400,
+                            "headers": [(b"content-type", b"text/plain; charset=utf-8"),
+                                        (b"content-length", str(len(body)).encode())]})
+                await send({"type": "http.response.body", "body": body})
+                return
+        await self.app(scope, receive, send)
+
+
+def offline() -> bool:
+    """The Hugging Face libraries are told to stay offline (HF_HUB_OFFLINE or TRANSFORMERS_OFFLINE, read as they read
+    them): then nothing is downloaded here either."""
+    return any(os.environ.get(key, "").strip().upper() in ("1", "ON", "YES", "TRUE")
+               for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"))
+
+
+def pinned_snapshot(repo: str) -> Optional[str]:
+    """The snapshot folder of the default model at the commit OpenAmika pins, every file in it checked against its
+    pinned size and SHA-256, and nothing else in it that a loader may read (a file or folder the commit does not
+    have; unless offline, that is set aside and what is missing or different is downloaded and checked first;
+    offline, nothing is written). None for a model without a pin. Raises when a pinned file is missing or different
+    and cannot be downloaded, or when something the commit does not have is there and stays (offline, or it cannot be
+    moved). scripts/setup_core.py does it, so the setup and this service check the same files the same way."""
+    found = setup_core().pinned_snapshot(repo, VERIFIED, fetch=not offline())
+    return str(found[0]) if found else None
+
+
+def setup_core():
+    """scripts/setup_core.py (standard library only): the pinned snapshots, and where the Hugging Face cache is."""
+    scripts = str(ROOT / "scripts")
+    if scripts not in sys.path:
+        sys.path.append(scripts)
+    import setup_core as module
+    return module
+
 
 DEFAULT_PROMPT_ZH = (
     "请用一到两句简洁的话描述这张图片中的内容。"
@@ -67,18 +158,18 @@ class SmallVLM:
     @staticmethod
     def _cached_snapshot(repo: str) -> bool:
         """Is a snapshot of `repo` in the local Hugging Face cache? A plain filesystem check, made before the
-        Hub libraries are imported (their offline switch is read at import time)."""
-        import os
-        from pathlib import Path
-        hub = os.environ.get("HF_HUB_CACHE") or str(Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub")
-        snapshots = Path(hub) / ("models--" + repo.replace("/", "--")) / "snapshots"
-        return any((p / "config.json").is_file() for p in snapshots.glob("*")) if snapshots.is_dir() else False
+        Hub libraries are imported (their offline switch is read at import time). The cache is where the setup put
+        the model: setup_core.hub_cache finds it as huggingface_hub does (HF_HUB_CACHE, HUGGINGFACE_HUB_CACHE,
+        HF_HOME, XDG_CACHE_HOME, else ~/.cache/huggingface/hub)."""
+        return setup_core().hf_cached(repo) is not None
 
     def load(self):
         import os
         import torch
 
-        cached = self._cached_snapshot(self.repo)
+        # the default model: its pinned snapshot folder, every file checked (None for the others, loaded by name)
+        snapshot = pinned_snapshot(self.repo)
+        cached = bool(snapshot) or self._cached_snapshot(self.repo)
         if cached:
             # The model is in the local cache: never ask the Hub. `local_files_only` alone was not enough —
             # transformers still sent a HEAD for processor_config.json, one reset connection closed the Hub
@@ -87,18 +178,19 @@ class SmallVLM:
             os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         from transformers import AutoProcessor, AutoModelForImageTextToText
 
+        source = snapshot or self.repo
         kwargs = {}
         if self.family == "qwen":
             # same small pixel budget as the original service — keeps latency low
             kwargs = {"min_pixels": 28 * 28 * 4, "max_pixels": 28 * 28 * 128}
         try:
-            self._processor = AutoProcessor.from_pretrained(self.repo, local_files_only=cached, **kwargs)
+            self._processor = AutoProcessor.from_pretrained(source, local_files_only=cached, **kwargs)
             self._model = AutoModelForImageTextToText.from_pretrained(
-                self.repo, dtype=torch.bfloat16, local_files_only=cached
+                source, dtype=torch.bfloat16, local_files_only=cached
             )
         except Exception as error:
-            if not cached:
-                raise
+            if not cached or snapshot:
+                raise           # the pinned model never goes back to its repository's main branch
             # the cache turned out incomplete: go online once (flip the switch the libraries read at import)
             print(f"[vlm] {self.repo} could not load from the local cache ({type(error).__name__}: {str(error)[:120]}); downloading", flush=True)
             for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
@@ -354,13 +446,20 @@ class InferenceLoop:
 
 def download(key: str) -> int:
     """Put a model into the Hugging Face cache now (scripts/setup_core.py), so the first start does not wait for it:
-    the repository's files (no ONNX / GGUF variants), then its processor is loaded once from the cache as a check."""
+    the repository's files (no ONNX / GGUF variants), then its processor is loaded once from the cache as a check. The
+    default model's files are the pinned ones it reads, each checked (the setup fetched them already and runs this
+    offline); another model's come from its repository's main branch, not pinned."""
     repo = MODELS[key][0]
     t0 = time.time()
     try:
-        from huggingface_hub import snapshot_download
-        path = snapshot_download(repo, ignore_patterns=["onnx/*", "*.onnx", "*.onnx_data", "*.gguf", "*.msgpack", "*.h5",
-                                                        "*.ot", "*.tflite"])
+        path = pinned_snapshot(repo)
+        if path:
+            os.environ.setdefault("HF_HUB_OFFLINE", "1")
+            os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+        else:
+            from huggingface_hub import snapshot_download
+            path = snapshot_download(repo, ignore_patterns=["onnx/*", "*.onnx", "*.onnx_data", "*.gguf", "*.msgpack",
+                                                            "*.h5", "*.ot", "*.tflite"])
         from transformers import AutoProcessor
         AutoProcessor.from_pretrained(path)
     except Exception as error:  # noqa: BLE001  (reported in one line for the setup summary)
@@ -416,6 +515,7 @@ def main():
                   args.max_dps, args.change_threshold).start()
 
     app = FastAPI(title="OpenAmika Vision")
+    app.add_middleware(LocalHostOnly)      # only requests addressed to 127.0.0.1 / localhost / [::1]
 
     @app.get("/api/latest")
     def api_latest():

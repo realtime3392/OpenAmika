@@ -298,7 +298,7 @@ def save_key(env_path, key):
             break
     else:
         lines.append(entry)
-    _write_atomic(env_path, "\n".join(lines) + "\n")
+    _write_atomic(env_path, "\n".join(lines) + "\n", private=True)
     _KEY_STAMP = next(_KEY_CHANGES)     # before the key itself: from here on a config read earlier gets no key
     os.environ[KEY_ENV] = key
 

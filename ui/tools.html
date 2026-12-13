@@ -96,6 +96,10 @@
       <summary>Raw config (tools.json)</summary>
       <div class="inner">
         <textarea id="rawConfig" class="mono" rows="14" spellcheck="false"></textarea>
+        <p class="card-hint" style="margin-top:8px;">Keys stay in the brain and show here as
+        <code>__OPENAMIKA_KEEP_SECRET__</code>: every header, and each env var whose name says key, token, secret,
+        password or auth, or whose value looks like a key. Leave one as it is to keep it, or type the new value in its
+        place. Keep keys in env or headers: one written into args or a URL shows here as it is.</p>
         <div style="display:flex; gap:12px; margin-top:10px;">
           <button class="btn small" id="rawSave">Save raw config</button>
           <span class="card-hint">Full document — env vars, headers, cwd live here.</span>

@@ -39,7 +39,7 @@ class ControlProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(request['headers'], {'X-Build-F-Action': 'reset-meter'})
 
     async def test_bad_origin_missing_action_busy_and_payload_rejected(self):
-        cases = [(self.request(origin='https://evil.test'), 403),
+        cases = [(self.request(origin='https://pages.example'), 403),
                  (self.request(action='wrong'), 403),
                  (self.request(headers={'content-type': 'text/plain'}), 415),
                  (self.request(value=['bad']), 400),

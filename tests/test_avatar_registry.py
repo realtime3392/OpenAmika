@@ -9,10 +9,14 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+from avatar_cache import plain_relative_path
+
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "speech" / "api.py"
 WANTED = {"_AVATAR_STAGE_KEYS", "_AVATAR_EDITABLE_KEYS", "_avatar_stage_config", "_avatar_dir",
-          "_avatar_model3", "_avatar_banks_doc", "avatar_models", "avatar_banks_set"}
+          "_avatar_model3", "_avatar_banks_doc", "avatar_models", "avatar_banks_set", "_stage_require_same_origin"}
 
 
 class HTTPException(Exception):
@@ -36,7 +40,7 @@ def _load(models_dir: Path):
     ns = {"Path": Path, "json": json, "os": __import__("os"), "Optional": __import__("typing").Optional, "HTTPException": HTTPException,
           "Request": object, "logger": SimpleNamespace(warning=lambda *a, **k: None),
           "voice_adapter": SimpleNamespace(V2_KEYS=["casual_happy", "polite_neutral"]),
-          "AVATAR_MODELS_DIR": models_dir}
+          "AVATAR_MODELS_DIR": models_dir, "plain_relative_path": plain_relative_path}
     exec("\n\n".join(pieces), ns)
     return ns
 
@@ -72,22 +76,44 @@ def test_stage_config_ignores_nonsense():
     assert cfg == {"head_y": 0.3}
 
 
+class Req:
+    """The Setup page's save (ui/setup.js): a same-origin POST, so the browser sends the page's Origin."""
+
+    def __init__(self, body, origin="http://127.0.0.1:53000"):
+        self.url = SimpleNamespace(scheme="http", netloc="127.0.0.1:53000")
+        self.headers = {"origin": origin} if origin else {}
+        self.body = body
+
+    async def json(self):
+        return self.body
+
+
 def test_a_setup_page_save_keeps_role_and_placement_it_does_not_edit(tmp_path):
     _model(tmp_path, "Host", {"display_name": "Host", "role": "agent", "nx": 0.84, "ny": 0.7, "head_y": 0.26, "scale": 0.42})
     ns = _load(tmp_path)
 
-    class Req:
-        async def json(self):
-            return {"config": {"display_name": "Hermes doll", "scale": 0.5, "mouth_open_param": "ParamMouthOpenY"},
-                    "banks": {"casual_happy": {"emotes": [], "movements": [{"name": "talk1", "likelihood": 80}]},
-                              "bogus_key": {"movements": []}}}
-
-    out = asyncio.run(ns["avatar_banks_set"]("Host", Req()))
+    out = asyncio.run(ns["avatar_banks_set"]("Host", Req(
+        {"config": {"display_name": "Hermes doll", "scale": 0.5, "mouth_open_param": "ParamMouthOpenY"},
+         "banks": {"casual_happy": {"emotes": [], "movements": [{"name": "talk1", "likelihood": 80}]},
+                   "bogus_key": {"movements": []}}})))
     assert out == {"ok": True}
     saved = json.loads((tmp_path / "Host" / "banks.json").read_text(encoding="utf-8"))
     assert saved["config"] == {"display_name": "Hermes doll", "scale": 0.5, "mouth_open_param": "ParamMouthOpenY",
                                "role": "agent", "nx": 0.84, "ny": 0.7, "head_y": 0.26}
     assert saved["banks"] == {"casual_happy": {"emotes": [], "movements": [{"name": "talk1", "likelihood": 80}]}}
+
+
+def test_only_the_setup_page_saves_a_models_banks(tmp_path):
+    """A page from another site (an HTML form included) or a request without the page's Origin changes nothing."""
+    _model(tmp_path, "Amika", {"display_name": "Amika"}, {"casual_happy": {"emotes": [{"name": "mine", "likelihood": 80}]}})
+    before = (tmp_path / "Amika" / "banks.json").read_bytes()
+    ns = _load(tmp_path)
+    for origin in ("https://elsewhere.example", "null", "http://127.0.0.1:8080", None):
+        with pytest.raises(HTTPException) as refused:
+            asyncio.run(ns["avatar_banks_set"]("Amika", Req({"config": {"display_name": "<b>x</b>"}, "banks": {}},
+                                                            origin=origin)))
+        assert refused.value.status_code == 403, origin
+    assert (tmp_path / "Amika" / "banks.json").read_bytes() == before
 
 
 def test_tts_audio_tells_the_page_which_tier_spoke():

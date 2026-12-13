@@ -42,7 +42,7 @@ speaks first, nothing runs before she has.
 
 **Processes** are started by `launch.py` (the services in `settings.json` and the agents' `autostart` from
 `config/tools.json` first, in parallel; then embedder → brain → vision → speech → messengers, each
-health-gated, logs in `logs/`), stopped by `Stop_OpenAmika.ps1` strictly by script path and
+health-gated, logs in `logs/`), stopped by `Stop_OpenAmika.ps1` (Windows) or `stop_openamika.sh` (Linux) strictly by script path and
 `logs/instance.json`. Ports, interpreters, TTS URL and the embedder block live in `settings.json`; the
 helpers' URLs, keys and start commands in `config/tools.json`.
 

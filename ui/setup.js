@@ -506,7 +506,11 @@
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ enabled: $("vmapEnabled").checked, voice: $("vmapVoice").value.trim(), map }),
       });
-      if (!response.ok) throw new Error("save failed (" + response.status + ")");
+      if (!response.ok) {
+        // the gateway's own words (a change from anywhere but her own page is refused), as the Reset shows them
+        const payload = await response.json().catch(() => ({}));
+        throw new Error((typeof payload.detail === "string" && payload.detail) || "save failed (" + response.status + ")");
+      }
       toast($("vmapEnabled").checked
         ? "Voice adapter ON — speaking through " + ($("vmapVoice").value.trim() || "default") + "."
         : "Voice adapter OFF — raw 69-key tags pass through (needs a V2-native voice).");
@@ -515,8 +519,15 @@
   }
   $("vmapSave").addEventListener("click", saveVoiceMap);
   $("vmapReset").addEventListener("click", async () => {
-    await fetch("/api/voice_map/reset", { method: "POST" }).catch(() => {});
-    toast("Voice map reset to the shipped default (adapter ON, MekaHime_Amika, built-in map).");
+    try {
+      const response = await fetch("/api/voice_map/reset", { method: "POST" });
+      if (!response.ok) {
+        // the gateway's own words (a reset from anywhere but her own page is refused): never shown as done
+        const payload = await response.json().catch(() => ({}));
+        throw new Error((typeof payload.detail === "string" && payload.detail) || "reset failed (" + response.status + ")");
+      }
+      toast("Voice map reset to the shipped default (adapter ON, MekaHime_Amika, built-in map).");
+    } catch (error) { toast(String(error.message || error), true); }
     loadVoiceMap();
   });
 

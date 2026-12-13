@@ -319,7 +319,8 @@ def test_status_payload_lists_jobs_and_kinds(wired):
     assert payload["servers"]["hermes"]["kind"] == "agent" and payload["servers"]["iot"]["kind"] == "mcp"
     assert payload["servers"]["hermes"]["persona_note"].startswith("你电脑上的小帮手")
     assert payload["jobs"][0]["step"] == "opening browser"
-    assert payload["config"] is wired["cfg"]           # the raw document, env/cwd included, for the page's editor
+    # the document for the page's editor, cwd and all, as a copy (env/headers values are masked: test_tools_secrets.py)
+    assert payload["config"] == wired["cfg"] and payload["config"] is not wired["cfg"]
 
 
 # ───────────────────────────── health ─────────────────────────────
@@ -524,6 +525,35 @@ def test_autostart_paths_expand_variables_and_resolve_from_the_openamika_folder(
     cfg["autostart"] = "hermes gateway"
     f_tools.start_agent("hermes", cfg, force=True)
     assert FakeProc.launches[-1].cmd == ["hermes", "gateway"] and FakeProc.launches[-1].kwargs["cwd"] is None
+
+
+def test_the_page_gets_the_start_command_as_written_not_as_run(launchable, monkeypatch, tmp_path):
+    """A %VARIABLE% in a start command is expanded from the brain's environment, which holds brain/.env's keys. The
+    command as run goes only to logs/agent-<name>.log and the console; the health detail the Tools page shows says the
+    command as written: while the helper starts, once it exited, and when the start budget is spent."""
+    monkeypatch.setenv("OA_TEST_SECRET", "oa-test-value-not-for-the-page")
+    cfg = launchable["cfg"]["mcpServers"]["hermes"]
+    cfg["autostart"] = {"command": "C:/hermes/bin/hermes.exe", "args": ["gateway", "--token", "%OA_TEST_SECRET%"]}
+    starting = f_tools.probe_health("hermes", cfg, force=True)
+    assert FakeProc.launches[-1].cmd[-1] == "oa-test-value-not-for-the-page"          # the helper gets the value
+    assert starting["reason"] == "starting" and "hermes.exe gateway --token %OA_TEST_SECRET%" in starting["detail"]
+    FakeProc.launches[-1].returncode = 1
+    exited = f_tools.probe_health("hermes", cfg, force=True)
+    assert exited["reason"] == "start_failed" and "--token %OA_TEST_SECRET% exited with code 1" in exited["detail"]
+    pages = [json.dumps(f_tools._status_payload())]
+    monkeypatch.setattr(f_tools, "_AUTOSTART_GRACE", 0.0)
+    monkeypatch.setattr(f_tools, "_AUTOSTART_MIN_GAP", 0.0)
+    for _ in range(3):
+        last = f_tools.probe_health("hermes", cfg, force=True)
+        pages.append(json.dumps(f_tools._status_payload()))
+    assert last["reason"] == "start_failed" and "start attempts (C:/hermes/bin/hermes.exe gateway --token %OA_TEST_SECRET%)" in last["detail"]
+    assert len(FakeProc.launches) == 3
+    for page in pages:
+        assert "oa-test-value-not-for-the-page" not in page and "%OA_TEST_SECRET%" in page
+    for launch in FakeProc.launches:
+        launch.kwargs["stdout"].close()                 # the log file each launch was handed (flushes its first line)
+    log = (tmp_path / "agent-hermes.log").read_text("utf-8")
+    assert log.count("gateway --token oa-test-value-not-for-the-page") == 3        # the log keeps the command as run
 
 
 def test_no_autostart_means_plain_unreachable(wired):

@@ -8,8 +8,10 @@
   let state = null;        // last GET /api/build_f/tools payload (jobs and approvals are shown on the Use page)
 
   function configFromState(s) {
-    // the brain hands over the raw tools.json (env / cwd / headers included) — a save must never strip
-    // what the cards do not show. The reconstruction below is only for a brain that predates "config".
+    // the brain hands over tools.json (env / cwd / headers included) — a save must never strip what the cards
+    // do not show. Each value that is or may be a key (every header, an env value named or shaped like one) comes as
+    // "__OPENAMIKA_KEEP_SECRET__" and goes back unchanged, and the brain keeps the value saved at that place. The
+    // reconstruction below is only for a brain that predates "config".
     if (s.config && typeof s.config === "object") {
       const doc = JSON.parse(JSON.stringify(s.config));
       doc.mcpServers = doc.mcpServers && typeof doc.mcpServers === "object" ? doc.mcpServers : {};

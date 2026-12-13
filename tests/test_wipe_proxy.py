@@ -178,7 +178,7 @@ class WipeProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.http.calls, [])
 
     async def test_raw_forwarded_headers_cannot_change_origin_trust(self):
-        await self.assert_refused(Request(origin='https://evil.test', headers={'x-forwarded-host': 'evil.test', 'x-forwarded-proto': 'https'}), 403)
+        await self.assert_refused(Request(origin='https://pages.example', headers={'x-forwarded-host': 'pages.example', 'x-forwarded-proto': 'https'}), 403)
         self.assertEqual(self.http.calls, [])
 
     async def test_busy_audio_generation_asr_and_connecting_refuse_without_disconnect(self):

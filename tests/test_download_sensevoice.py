@@ -86,6 +86,13 @@ class DownloaderTests(unittest.TestCase):
         self.assertEqual(self.run_main()[0], 0)          # a normal run repairs it
         self.assertEqual((dl.DEST / "config.yaml").read_bytes(), BLOBS["config.yaml"])
 
+    def test_verify_does_not_create_the_model_directory(self):
+        dl.DEST = dl.DEST / "speech" / "models"
+        rc, out = self.run_main("--verify")
+        self.assertEqual(rc, 1)
+        self.assertIn("is missing", out)
+        self.assertFalse(dl.DEST.parent.exists())
+
     def test_finished_part_file_is_promoted(self):
         (dl.DEST / "config.yaml.part").write_bytes(BLOBS["config.yaml"])
         dl.SOURCES = (self.base + "/missing/{name}",)     # nothing downloadable: the .part must be enough

@@ -42,6 +42,20 @@ class LauncherTargetTests(unittest.TestCase):
         self.assertEqual(launch.launcher_target('python "launch.py'), "")
 
 
+class StopReasonTests(unittest.TestCase):
+    def test_a_plain_ctrl_c_is_logged_with_its_name(self):
+        # Ctrl+C in her console raises KeyboardInterrupt without a text (always so on Windows); an exception is never
+        # false, so `error or "Ctrl+C"` logged ": stopping everything started here"
+        self.assertEqual(launch.stop_reason(KeyboardInterrupt()), "Ctrl+C")
+
+    def test_a_signal_is_logged_by_its_name(self):
+        self.assertEqual(launch.stop_reason(KeyboardInterrupt("SIGTERM")), "SIGTERM")
+
+    def test_the_launcher_logs_its_stop_with_that_reason(self):
+        import inspect
+        self.assertIn("log(f'{stop_reason(error)}: stopping everything started here')", inspect.getsource(launch.main))
+
+
 class LocalRolesTests(unittest.TestCase):
     def _with_roles(self, selections):
         tmp = tempfile.TemporaryDirectory()

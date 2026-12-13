@@ -26,6 +26,9 @@ acknowledgements, forced audio stops, and provider errors. Shared-control checks
 saved devices while forwarding the upstream model-unlock header. Handoff checks from the
 page cover a saved device that it cannot name, and where focus rests while she is out.
 
+The Setup page check (`setup-page.test.cjs`) presses the voice map's Reset and Save and checks
+what the page says when the gateway does it, refuses it, or does not answer.
+
 HTTP APIs and dialog sockets are fixtures; camera and microphone streams use
 Chromium's synthetic devices. No server is started, and no running OpenAmika stack,
 keys, licensed model downloads, or physical camera/microphone are needed. The native

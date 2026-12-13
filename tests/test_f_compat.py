@@ -369,9 +369,12 @@ class DiscoverTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp) / ".env"
             env.write_text("OPENROUTER_API_KEY=keep\n", encoding="utf-8")
+            env.chmod(0o644)                                    # as a umask leaves it
             save_key(env, "first")
             save_key(env, "second")
             self.assertEqual(env.read_text(encoding="utf-8").splitlines(), ["OPENROUTER_API_KEY=keep", KEY_ENV + "=second"])
+            if os.name != "nt":                                 # only her user may read her keys (Linux, macOS)
+                self.assertEqual(env.stat().st_mode & 0o777, 0o600)
         self.assertEqual(saved_key({"base_url": BASE, "key_base_url": BASE}), "second")
         self.assertEqual(saved_key({"base_url": "https://elsewhere.example/v1", "key_base_url": BASE}), "")
         self.assertEqual(saved_key({"base_url": BASE, "key_base_url": None}), "")

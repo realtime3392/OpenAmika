@@ -24,6 +24,9 @@ The bridge cannot be pointed at a hosted API, and it has nothing to do with API 
   refused when the bridge starts and again on every call.
 - No API key is read, stored or sent. There is no option for one.
 - It listens on this machine only unless you tell it otherwise, and refuses requests that come from a web page.
+  While it listens on this machine only, it also refuses a request that names it anything but `localhost` or a
+  loopback address such as `127.0.0.1`: a page from another site can make its own name lead to this machine.
+  Opened to your network with `--listen`, it answers whatever name the other machines know it by.
 
 ## Use
 

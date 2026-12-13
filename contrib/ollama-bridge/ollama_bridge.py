@@ -321,15 +321,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Origin"):
             raise BridgeError(403, "Requests from web pages are refused")
         if not self.server.loopback_only:
-            return
-        name = (self.headers.get("Host") or "").strip()
-        name = name[1:name.index("]")] if name.startswith("[") and "]" in name else name.rsplit(":", 1)[0]
-        try:
+            return              # opened to the network on purpose (--listen 0.0.0.0:...): callers use names of their own
+        try:                    # the name in lower case, without its port or IPv6 brackets
+            name = urlsplit("//" + (self.headers.get("Host") or "")).hostname or ""
             local = name == "localhost" or ipaddress.ip_address(name).is_loopback
-        except ValueError:
+        except ValueError:      # no Host, a malformed one, or a name that is not this machine's
             local = False
         if not local:
-            raise BridgeError(403, "This bridge listens on this machine only")
+            raise BridgeError(400, "This bridge listens on this machine only")
 
     def body(self):
         if not 0 < self.unread <= MAX_BODY:

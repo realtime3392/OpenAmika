@@ -1,9 +1,11 @@
 """launch.py pre-flight on a fresh checkout: it must never crash, and it must name what is missing and how to get it,
 her voice and her Live2D model above all. Offline: nothing is started and no port of a running stack is touched."""
+import ast
 import contextlib
 import http.server
 import importlib.util
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -44,6 +46,7 @@ def fresh(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_HOME", raising=False)                    # never this machine's own Hermes home
     monkeypatch.delenv("API_SERVER_KEY", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
+    monkeypatch.setenv("HOME", str(tmp_path / "Home"))
     return tmp_path
 
 
@@ -91,8 +94,12 @@ def test_nothing_installed_is_named_with_its_fix_and_never_crashes(fresh):
     emb, vis = cfg["embedder"], {**cfg["vision"], "enabled": True}
     report = launch.preflight(cfg, emb, vis, None, None, services, agents, [], deep=True, held_iot=held)
     got = checks(report)
-    assert got["brain python"][0] == "err" and "setup_windows.ps1" in got["brain python"][1]
-    assert got["TTS (voice)"] == ("err", "her voice server is not installed — run python " + str(Path("scripts/setup_tts.py")))
+    # the setup as the person runs it on this system: the wrapper that finds Python 3.11 (README, "Install her")
+    setup = ("run powershell -ExecutionPolicy Bypass -File scripts\\setup_windows.ps1 " if os.name == "nt" else
+             "run ./scripts/setup_linux.sh " if sys.platform == "linux" else "run python3 scripts/setup_core.py ")
+    python = "python" if os.name == "nt" else "python3"
+    assert got["brain python"][0] == "err" and setup in got["brain python"][1]
+    assert got["TTS (voice)"] == ("err", f"her voice server is not installed — run {python} " + str(Path("scripts/setup_tts.py")))
     assert got["her voice"][0] == "err" and "type yes to accept her license" in got["her voice"][1]
     assert got["Live2D model"][0] == "err" and "setup_tts.py" in got["Live2D model"][1]
     assert "embedder check" not in got and "vision check" not in got     # their python rows already say it
@@ -240,15 +247,17 @@ def test_a_voice_server_without_her_voice_on_her_port_is_a_problem(fresh):
 def test_ports_held_by_this_openamika_are_fine_and_others_are_named(fresh, monkeypatch):
     cfg = example_cfg(fresh)
     monkeypatch.setattr(launch, "listeners", lambda: {cfg["brain_port"]: 101, cfg["chat_port"]: 202, 5215: 303})
+    script = str(launch.ROOT / "brain" / "webui.py")
     procs = [{"pid": 101, "ppid": 1, "name": "python.exe", "exe": "python.exe",
-              "cmd": f'python.exe -u "{launch.ROOT / "brain" / "webui.py"}"'},              # this folder's brain
+              "cmd": f'python.exe -u "{script}"', "argv": ["python.exe", "-u", script]},    # this folder's brain
              {"pid": 202, "ppid": 1, "name": "python.exe", "exe": "python.exe",
               "cmd": "python.exe -u D:\\Other\\OpenAmika\\speech\\api.py"},                 # another checkout
              {"pid": 303, "ppid": 1, "name": "python.exe", "exe": "", "cmd": ""}]         # an administrator window
     got = checks(launch.preflight(cfg, None, None, None, None, [], [], procs))
     assert got["brain port"] == ("ok", f"{cfg['brain_port']} held by this OpenAmika (running)")
     assert got["web/speech port"][0] == "err" and "in use by pid 202" in got["web/speech port"][1]
-    assert got["messengers port"][0] == "err" and "administrator" in got["messengers port"][1]
+    reason = "administrator" if os.name == "nt" else "in use by pid 303"
+    assert got["messengers port"][0] == "err" and reason in got["messengers port"][1]
 
 
 def test_the_messengers_port_comes_from_settings(fresh):
@@ -363,6 +372,35 @@ def test_hermes_key_check_finds_the_default_home_without_an_autostart(fresh, mon
     assert launch.hermes_checks(tools["mcpServers"]["hermes"], None) == []
 
 
+def test_a_helpers_row_names_its_address_by_scheme_host_and_port_only(fresh):
+    """--check, logs/preflight.json, the diagnose zip and the dashboard show a helper's address: a user name, password,
+    path or query written into HERMES_URL or NANOMUSE_URL never comes with it."""
+    assert launch.shown_url("http://user:pw@127.0.0.1:8642/v1?token=x#y") == "http://127.0.0.1:8642"
+    assert launch.shown_url("https://[::1]:9/x") == "https://[::1]:9"
+    assert launch.shown_url("http://Agent.Example/p") == "http://agent.example"
+    for odd in ("", "not an address", "http://[::1", "http://host:notaport/"):
+        assert launch.shown_url(odd) == "its configured address", odd
+    up, closed = free_port(), free_port()
+    tools = {"enabled": True, "mcpServers": {
+        **tools_with("hermes", {"env": {"HERMES_URL": f"http://127.0.0.1:{up}/PLANTED-path"}})["mcpServers"],
+        **tools_with("nanomuse", {"env": {"NANOMUSE_URL": f"http://owner:PLANTED-password@127.0.0.1:{closed}"
+                                                          "/PLANTED-path?key=PLANTED-query"}})["mcpServers"]}}
+    cfg, (services, held, agents) = services_for(example_cfg(fresh), fresh / "vendor" / "tts-engine")
+    with serve(up, {"/PLANTED-path/health": {"ok": True}}):
+        report = launch.preflight(cfg, None, None, tools, None, services, [], [], held_iot=held)
+    got = checks(report)
+    assert got["agent hermes"] == ("ok", f"online at http://127.0.0.1:{up}")
+    assert got["agent nanomuse"][0] == "err"
+    assert got["agent nanomuse"][1].startswith(f"not running at http://127.0.0.1:{closed} and no autostart")
+    assert "PLANTED" not in json.dumps(report.checks)
+    started = tools_with("nanomuse", {"env": {"NANOMUSE_URL": f"http://owner:PLANTED-password@127.0.0.1:{closed}/PLANTED-path"},
+                                      "autostart": "nanomuse serve"})
+    agent = launch.agent_services(started)[0]
+    assert agent.url == f"http://127.0.0.1:{closed}"                    # the dashboard row's address
+    agent.state = "up"
+    assert "PLANTED" not in agent.light(0)[2] and agent.light(0)[2].endswith(f"http://127.0.0.1:{closed}")
+
+
 def test_the_paper_doll_row(fresh):
     cfg = example_cfg(fresh)
     models = fresh / "avatar" / "models"
@@ -404,3 +442,160 @@ def test_the_shipped_tools_example_starts_the_helpers_from_their_documented_home
     rows = launch.hermes_checks(example["mcpServers"]["hermes"], agents["hermes"])
     assert rows[0][0] == "warn" and "not set yet" in rows[0][2]
     assert launch.agents_switched_on(example) and not launch.agents_switched_on({**example, "enabled": False})
+
+
+def test_resolve_keeps_windows_absolute_paths_untouched():
+    assert launch.resolve(r"C:\OpenAmika\envs\brain\python.exe") == Path(r"C:\OpenAmika\envs\brain\python.exe")
+    assert launch.resolve("C:/OpenAmika/Nanomuse/data") == Path("C:/OpenAmika/Nanomuse/data")
+    assert launch.resolve(r"\\server\share\OpenAmika") == Path(r"\\server\share\OpenAmika")
+    expected_rel = "envs/brain/Scripts/python.exe" if os.name != "nt" else r"envs\brain\Scripts\python.exe"
+    assert launch.resolve(r"envs\brain\Scripts\python.exe") == launch.ROOT / expected_rel
+
+
+def test_the_setup_the_launcher_names_is_the_entry_point_of_each_system():
+    """A missing environment, a broken one and a missing settings.json send the person to the core setup: on Linux to
+    the wrapper that finds Python 3.11 (Arch's python3 is newer than the setup accepts), as the README does."""
+    assert launch.setup_core_command("nt", "win32") == "powershell -ExecutionPolicy Bypass -File scripts\\setup_windows.ps1"
+    assert launch.setup_core_command("posix", "linux") == "./scripts/setup_linux.sh"
+    assert launch.setup_core_command("posix", "darwin") == "python3 scripts/setup_core.py"
+    assert launch.SETUP_CORE == launch.setup_core_command()
+    for script in ("setup_windows.ps1", "setup_linux.sh", "setup_core.py"):
+        assert (ROOT / "scripts" / script).is_file(), script
+    readme = (ROOT / "README.md").read_text("utf-8")
+    assert launch.setup_core_command("nt", "win32") in readme and launch.setup_core_command("posix", "linux") in readme
+
+
+def imported_modules(*paths):
+    """Every module the Python files under paths import, by its full name and each name above it (google.genai,
+    google)."""
+    found = set()
+    for path in paths:
+        for source in ([path] if path.is_file() else sorted(path.rglob("*.py"))):
+            for node in ast.walk(ast.parse(source.read_text("utf-8-sig"))):
+                names = [alias.name for alias in node.names] if isinstance(node, ast.Import) else []
+                if isinstance(node, ast.ImportFrom) and node.module and not node.level:
+                    names = [node.module, *(f"{node.module}.{alias.name}" for alias in node.names)]
+                for name in names:
+                    parts = name.split(".")
+                    found.update(".".join(parts[:i + 1]) for i in range(len(parts)))
+    return found
+
+
+QWEN = "Qwen/Qwen3-VL-2B-Instruct"
+QWEN_FILES = {"config.json": b'{"model_type": "qwen3_vl"}', "model.safetensors": b"the pinned weights"}
+QWEN_COMMIT = "89644892" * 5
+
+
+@pytest.fixture()
+def pinned_qwen(tmp_path, monkeypatch):
+    """Her eyes switched on with their default model pinned to a small stand-in commit (scripts/setup_core.py as the
+    launcher imports it), the Hugging Face cache in tmp_path, and vision/vlm_service.py --check answering as it does
+    with every import in place. Returns (snapshot folder, not made yet, vision block)."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import setup_core
+    pins = tmp_path / "pins.json"
+    pins.write_text(json.dumps({"models": {QWEN: {"revision": QWEN_COMMIT, "files": {
+        rel: [len(data), __import__("hashlib").sha256(data).hexdigest()] for rel, data in QWEN_FILES.items()}}}}),
+        "utf-8")
+    monkeypatch.setattr(setup_core, "MODEL_PINS", pins)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(launch, "ROOT", tmp_path)                    # envs/vision/openamika-verified.json: none
+    monkeypatch.setattr(launch, "listeners", lambda: {})
+    monkeypatch.setattr(launch, "bind_state", lambda port, host="127.0.0.1": "")
+    run = launch.subprocess.run
+
+    def vision_python(cmd, **kw):
+        if any(str(part).endswith("vlm_service.py") for part in cmd):
+            return subprocess.CompletedProcess(cmd, 0, stdout="vision check: all importable (torch, transformers, cv2, "
+                                                          "PIL, numpy, fastapi, uvicorn, websocket)\n", stderr="")
+        return run(cmd, **kw)
+
+    monkeypatch.setattr(launch.subprocess, "run", vision_python)
+    cfg = example_cfg(tmp_path)
+    return tmp_path / "hub" / "models--Qwen--Qwen3-VL-2B-Instruct" / "snapshots" / QWEN_COMMIT, cfg, {
+        **cfg["vision"], "enabled": True, "python": sys.executable}
+
+
+def vision_row(cfg, vis):
+    report = launch.preflight(cfg, None, vis, None, None, [], [], [], deep=True)
+    return next((c["level"], c["detail"]) for c in report.checks if c["name"] == "vision check")
+
+
+OFFLINE = pytest.mark.parametrize("offline", ["", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"],
+                                  ids=["online", "HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"])
+
+
+@OFFLINE
+def test_the_vision_row_says_what_a_start_finds_in_the_pinned_snapshot(pinned_qwen, monkeypatch, offline):
+    """vlm_service.py --check looks at its imports only, so the launcher checks the pinned snapshot of her eyes' model
+    itself, as embed_server.py --check does for the embedder: as pinned, the row is green; not there, or there with a
+    file the pinned commit does not have, it says so, a warning that a start online puts right, a problem with
+    HF_HUB_OFFLINE or TRANSFORMERS_OFFLINE set (that start would stop), named as it is set. Nothing in the cache is
+    moved or written by it."""
+    snap, cfg, vis = pinned_qwen
+    if offline:
+        monkeypatch.setenv(offline, "1")
+    level, detail = vision_row(cfg, vis)
+    assert level == ("err" if offline else "warn")
+    assert detail.startswith(f"{QWEN} not cached yet: " + (f"{offline} is set, so the start cannot download it"
+                                                           if offline else "the first start downloads it"))
+    assert "(44 bytes); vision check: all importable" in detail
+    if offline:
+        assert detail.endswith(f"or start her once without {offline}")
+    snap.mkdir(parents=True)
+    for rel, data in QWEN_FILES.items():
+        (snap / rel).write_bytes(data)
+    assert vision_row(cfg, vis) == ("ok", "vision check: all importable (torch, transformers, cv2, PIL, numpy, fastapi, "
+                                          "uvicorn, websocket)")
+    (snap / "processor_config.json").write_bytes(b'{"chat_template": "{{ other }}"}')
+    level, detail = vision_row(cfg, vis)
+    assert level == ("err" if offline else "warn") and (snap / "processor_config.json").is_file()
+    assert detail.startswith(f"{QWEN} is not as pinned in the Hugging Face cache, " + (
+        f"and with {offline} set the start cannot put that right" if offline else "which the first start puts right")
+        + ": its snapshot folder holds a file that the pinned commit does not have (processor_config.json); ")
+    assert not (snap.parent.parent / "openamika-set-aside").exists()
+    assert not (launch.ROOT / "envs").exists()
+
+
+@OFFLINE
+def test_the_vision_row_names_a_model_without_a_pin_that_is_not_cached(pinned_qwen, monkeypatch, offline):
+    """A model chosen in settings.json has no pin: the row says whether it is in the cache, as the embedder's check
+    does for such a model, since a start offline cannot download it."""
+    _, cfg, vis = pinned_qwen
+    if offline:
+        monkeypatch.setenv(offline, "1")
+    vis = {**vis, "model": "qwen3-vl-4b"}
+    level, detail = vision_row(cfg, vis)
+    assert level == ("err" if offline else "warn")
+    assert detail.startswith("Qwen/Qwen3-VL-4B-Instruct not cached yet: " + (
+        f"{offline} is set, so the start cannot download it" if offline else "the first start downloads it")
+        + "; vision check: all importable")
+    snap = launch.Path(launch.os.environ["HF_HUB_CACHE"]) / "models--Qwen--Qwen3-VL-4B-Instruct" / "snapshots" / "main1"
+    snap.mkdir(parents=True)
+    (snap / "config.json").write_text("{}", "utf-8")
+    assert vision_row(cfg, vis) == ("ok", "vision check: all importable (torch, transformers, cv2, PIL, numpy, fastapi, "
+                                          "uvicorn, websocket)")
+
+
+def test_the_vision_row_is_a_problem_for_a_model_her_eyes_do_not_know(pinned_qwen):
+    _, cfg, vis = pinned_qwen
+    level, detail = vision_row(cfg, {**vis, "model": "qwen9-vl-1t"})
+    assert level == "err" and "vision/vlm_service.py does not know" in detail
+
+
+NOT_IMPORTED = {"tzdata": "the time-zone data zoneinfo reads", "socketio": "what flask_socketio runs on"}
+
+
+def test_the_brain_environment_is_checked_for_the_modules_its_programs_import():
+    """launch.py --check (its brain_python imports row) and the setup's brain row check that these modules import in
+    envs/brain. Each is one that the programs run there import (the brain, the launcher, her pet window, the setup's
+    scripts), or one that such a module needs (NOT_IMPORTED): a package nothing uses any more is not asked for."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import setup_core
+    imported = imported_modules(ROOT / "brain", ROOT / "launch.py", ROOT / "pet.py", ROOT / "scripts")
+    launcher = dict(launch.ENV_IMPORTS)["brain_python"]
+    setup = setup_core.ENV_SPECS["brain"][3]
+    assert set(launcher) <= set(setup)                       # the setup checks at least what the launcher checks
+    assert [name for name in setup if name not in imported and name not in NOT_IMPORTED] == []

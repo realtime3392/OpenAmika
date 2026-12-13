@@ -128,7 +128,7 @@ vendor/tts-engine/.venv/bin/python vendor/tts-engine/main.py --port 8002        
 
 | flag | default | |
 |---|---|---|
-| `--port` / `--host` | `8002` / `127.0.0.1` | bind address |
+| `--port` / `--host` | `8002` / `127.0.0.1` | bind address. On this computer only (a loopback address) it answers only requests that name it `localhost`, `127.0.0.1`, `[::1]` or that address: a web page whose own name leads to the PC gets 400. `0.0.0.0`, `::` or this PC's network address opens it to other machines, which may use any name: `/`, `/ping`, `/api/characters` and `/api/health` (its device, GPU, settings, request counts, last error and ffmpeg path) then answer any request that reaches the port without an `Origin` header, and a request with one (a browser's WebSocket handshake or POST) gets 403 unless `--cors`. A host name as `--host` keeps the name check, so give other machines an address |
 | `--device` | `auto` | `cuda` (or `cuda:N`) when available, then Apple `mps`, then `cpu` |
 | `--half` / `--no-half` | fp16 on CUDA | |
 | `--character` | first folder in `Speakers/` | speaker loaded at start; requests for another speaker switch to it |
@@ -143,7 +143,7 @@ vendor/tts-engine/.venv/bin/python vendor/tts-engine/main.py --port 8002        
 | `--no-cuda-graph` | off | disable upstream's CUDA-graph acceleration of the GPT stage |
 | `--no-warmup` | off | skip the start-up synthesis that makes the first real request fast |
 | `--verbose` | off | show upstream's console output |
-| `--cors` | off | let browser pages on other origins connect (local testing) |
+| `--cors` | off | let browser pages on other origins connect (local testing; socket.io-client needs `transports: ["websocket"]`, see below) |
 
 Start-up loads the models and runs four short warm-up lines (English, Chinese, Japanese, and English with a kana
 word, which loads the language splitter); `/ping` answers `503 loading` until then and `ok` afterwards, which is
@@ -164,6 +164,9 @@ on    error                {task_id, turn_id, error}
 GET   /ping  -> ok         GET /api/characters -> {characters: {...}, current}      GET /api/health -> JSON
 ```
 
+- **Socket.IO over WebSocket only**: connect with `transports=["websocket"]` (python-socketio, as the speech
+  gateway and `setup_tts.py`'s self-test do) or `transports: ["websocket"]` (socket.io-client). HTTP long-polling,
+  the default first step of both libraries, is not served (400).
 - **What OpenAmika sends** (`speech/api.py`, `TTSClient.request`): one request per sentence, text
   `【<tag>】.<sentence>` (the `.` is OpenAmika's own start anchor), `character_id` from the voice adapter (or
   `tts_character`), `audio_format: "wav"`, a non-empty `turn_id` (`<turn>-<index>`), and `language` `Chinese`,

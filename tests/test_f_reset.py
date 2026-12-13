@@ -70,7 +70,7 @@ class ResetTests(unittest.TestCase):
             self.assertEqual(self.route()[1],400)
         request=Request();request.headers={}
         self.g['request']=request;self.assertEqual(self.route()[1],403)
-        request=Request();request.headers={'X-Build-F-Action':'wipe-memory','Origin':'https://attacker.invalid'}
+        request=Request();request.headers={'X-Build-F-Action':'wipe-memory','Origin':'https://other.example'}
         self.g['request']=request;self.assertEqual(self.route()[1],403)
         self.assertEqual(self.memory.status()['events'],1)
         self.assertFalse((self.root/'memory_f/backups').exists())

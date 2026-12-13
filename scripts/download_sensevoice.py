@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Download the SenseVoiceSmall speech-recognition model into speech/models/ (~940 MB in total).
 
-    python scripts\\download_sensevoice.py            # download what is missing, verify all (scripts/setup_core.py runs it)
-    python scripts\\download_sensevoice.py --verify   # check the files, download nothing
+    python scripts/download_sensevoice.py            # download what is missing, verify all (scripts/setup_core.py runs it)
+    python scripts/download_sensevoice.py --verify   # check the files, write nothing
 
 Standard library only. Every file is pinned to the SHA-256 of the official iic/SenseVoiceSmall release
 (FunAudioLLM), fetched from ModelScope first and Hugging Face as a fallback (Hugging Face does not carry
@@ -136,7 +136,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Download / verify SenseVoiceSmall into speech/models/")
     parser.add_argument("--verify", action="store_true", help="only check the files, download nothing")
     args = parser.parse_args()
-    DEST.mkdir(parents=True, exist_ok=True)
+    if not args.verify:
+        DEST.mkdir(parents=True, exist_ok=True)
     print(f"SenseVoiceSmall -> {DEST}")
     failed = []
     for name, (size, sha) in FILES.items():

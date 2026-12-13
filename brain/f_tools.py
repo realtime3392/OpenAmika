@@ -31,6 +31,7 @@ Design (docs/TOOLS.md):
     "starting" for a grace period, and gives up after a few attempts (Start button on the Tools page
     resets the budget). The clerk waits a moment for a just-launched agent before giving up on an ask.
     Its paths may use %VARIABLES% and be relative to the OpenAmika folder (launch_path, as in launch.py).
+    The Tools page is shown the command as written; the one run (expanded) goes only to the agent's log and the console.
   * Open turns (she speaks on her own after his request, e.g. "fine, having Hermes look it up"): the
     clerk runs with the user's most recent message as the only quote source, at most once per message,
     and never takes approvals/answers from such a turn (webui._tools_after_turn decides when).
@@ -48,6 +49,14 @@ Design (docs/TOOLS.md):
     "kind": "iot") is never started or connected before the current version was accepted on the Tools
     page: the hub refuses it on every path, a config that switches one on is refused (409), and a new
     version holds IoT off again until it is accepted.
+  * Keys stay in the brain: the Tools page gets tools.json with every value that is or may be a key replaced by
+    _KEEP_SECRET (every header; an env or autostart env value whose name or value looks like a key, and env in a
+    shape or spelling OpenAmika does not read; anything under a name that says key, token, secret, password…; any
+    field OpenAmika does not read at the top of the file), and a save that sends it back keeps the value saved at the
+    same place (_public_config, _restore_secrets). A saved header is kept only while the server's URL stays the same.
+    The rest of a Tools answer follows the same rule: the page's limits and policies come from that copy, and the
+    health details, errors, jobs, the log, the dialogue, tool descriptions and the answer to each click show a hidden
+    value of eight characters or more as "(hidden)" (_hider).
   * Everything here is fail-quiet: a broken config, a dead MCP server or a missing `mcp`
     package must never break a conversation turn.
 
@@ -72,12 +81,14 @@ import json
 import urllib.request
 import os
 import re
+import ntpath
 import shlex
 import subprocess
 import sys
 import threading
 import time
 import uuid
+import copy
 from collections import deque
 from pathlib import Path
 
@@ -132,7 +143,7 @@ _LOG = deque(maxlen=120)          # {ts, turn_id, server, tool, arguments, ok, r
 _PENDING = {}                     # id -> {id, ts, turn_id, server, tool, arguments}  (confirm-policy MCP calls)
 _JOBS = {}                        # "server:job" -> job record (agent delegations)
 _HEALTH = {}                      # server -> {"ok", "reason", "detail", "version", "at"}  (agent probes, see probe_health)
-_AUTOSTART = {}                   # server -> {"attempts", "last", "proc", "cmd", "started_at", "error"}  (see start_agent)
+_AUTOSTART = {}                   # server -> {"attempts", "last", "proc", "cmd", "shown", "started_at", "error"}  (see start_agent)
 _health_wake = threading.Event()  # set to make the health loop probe now (config saved, Start button)
 _RELAY_QUEUE = deque()            # (note, context, reply_lang, attempts) waiting for a quiet moment to be spoken
 _DELIVERIES = []                  # relay turns started and not yet known to be spoken (see _check_deliveries)
@@ -183,11 +194,198 @@ def _config():
 def _save_config(doc: dict):
     CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
     tmp = CONFIG_PATH.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    text = json.dumps(doc, ensure_ascii=False, indent=2)
+    if os.name == "nt":
+        tmp.write_text(text, encoding="utf-8")
+    else:   # it holds the helpers' keys: only its owner may read it, whatever the umask (Linux, macOS)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)                # a .tmp an earlier save left keeps its own mode otherwise
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
     os.replace(tmp, CONFIG_PATH)
     global _cfg_sig
     with _cfg_lock:
         _cfg_sig = None  # force reload
+
+
+# Keys and tokens never leave the brain: the Tools page gets each value that is or may be one as _KEEP_SECRET, and a
+# save that sends _KEEP_SECRET back keeps the value saved at the same place in tools.json.
+_KEEP_SECRET = "__OPENAMIKA_KEEP_SECRET__"
+# A name that says its value is a secret has one of these words as the whole name or as one of its parts (split at
+# _, -, . and spaces and where lower case turns to upper case): HERMES_API_KEY, X-Api-Key, apiKey, Authorization,
+# API_KEYS. A part written as one word counts too when it ends in one of _SECRET_ENDINGS (ACCESSTOKEN, MYPASSWORD,
+# PRIVATEKEY), which "monkey", "keyboard" and "OAUTH" do not.
+_SECRET_WORDS = frozenset({"key", "keys", "apikey", "apikeys", "token", "tokens", "secret", "secrets", "password",
+                           "passwords", "passwd", "pass", "pwd", "passphrase", "authorization", "auth", "auths",
+                           "cookie", "cookies", "credential", "credentials", "bearer"})
+_SECRET_ENDINGS = ("token", "tokens", "secret", "secrets", "password", "passwords", "passwd", "passphrase",
+                   "credential", "credentials", "apikey", "apikeys", "accesskey", "privatekey", "secretkey",
+                   "signingkey", "masterkey", "clientkey", "sessionkey", "licensekey", "encryptionkey")
+_NAME_PARTS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+")
+# A value that looks like a key whatever its name (the idea of launch.py's SECRET_TEXT): a well-known key format, an
+# Authorization value, a JSON Web Token (three dotted parts, the first starting eyJ: a Home Assistant token is one),
+# one run of 24 or more characters of the kind keys are written in, or an address that carries a user name and
+# password or a query (where a token is often put).
+_SECRET_TEXT = re.compile(r"sk-or-v1-[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}"
+                          r"|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|xox[abeprs]-[A-Za-z0-9-]{10,}"
+                          r"|(?i:bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}|[MN][A-Za-z\d_-]{23,25}\.[\w-]{6}\.[\w-]{27,}"
+                          r"|\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]{8,}|\b\d{8,10}:[A-Za-z0-9_-]{35}\b")
+# What _hider takes off a hidden value's front before it looks for the rest too: a helper may log the token of an
+# "Authorization: Bearer <token>" header without its scheme.
+_AUTH_SCHEME = re.compile(r"^(?i:bearer|basic|token|bot)\s+")
+_TOKEN_RUN = re.compile(r"[A-Za-z0-9_+/=-]{24,}")
+_URL_WITH_SECRET = re.compile(r"\b[a-z][a-z0-9+.-]*://(?:[^\s/?#@]*@|[^\s?#]*[?#]\S)", re.I)
+# Fields at the top of tools.json that OpenAmika reads; any other is shown hidden (a save does not keep it).
+_TOP_FIELDS = ("enabled", "clerk_role", "limits", iot_disclaimer.RECORD_KEY)
+_POLICIES = ("auto", "confirm", "deny")
+_MISSING = object()
+
+
+def _name_says_secret(name) -> bool:
+    parts = [part.lower() for part in _NAME_PARTS.findall(str(name))]
+    return any(part in _SECRET_WORDS or part.endswith(_SECRET_ENDINGS) for part in parts)
+
+
+def _looks_secret(value: str) -> bool:
+    text = value.strip()
+    return bool(_TOKEN_RUN.fullmatch(text) or _SECRET_TEXT.search(text) or _URL_WITH_SECRET.search(text))
+
+
+def _hide_all(node, found):
+    """Every string and number in node as _KEEP_SECRET (the originals collected in found)."""
+    if isinstance(node, dict):
+        return {key: _hide_all(value, found) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_hide_all(value, found) for value in node]
+    if isinstance(node, str) or (isinstance(node, (int, float)) and not isinstance(node, bool)):
+        found.append(node)
+        return _KEEP_SECRET
+    return node
+
+
+def _hide_env(env, found):
+    """An env map with each value hidden whose name says it is a secret or that looks like one; the rest (an address,
+    instructions, a session name, a switch) is shown as it is. OpenAmika reads env as a map only: any other shape (a
+    list or a string of NAME=value) is hidden whole."""
+    if not isinstance(env, dict):
+        return _hide_all(env, found)
+    shown = {}
+    for key, value in env.items():
+        if isinstance(value, (dict, list)) or _name_says_secret(key) or (isinstance(value, str) and _looks_secret(value)):
+            shown[key] = _hide_all(value, found)
+        else:
+            shown[key] = value
+    return shown
+
+
+def _hide_field(key, value, found):
+    """A field of a server's entry, or of a map in it, as the page sees it. Every headers field (in any spelling, at
+    any depth) is hidden whole, and so is any env field other than the two OpenAmika reads (a server's own "env" and
+    its autostart "env", which _hide_env shows by name and value): an "Env" or "ENV" map, an env inside another field."""
+    if str(key).lower() in ("headers", "env"):
+        return _hide_all(value, found)
+    return _hide_named(value, key, found)
+
+
+def _hide_named(node, name, found):
+    """node as the page sees it: all of it hidden under a name that says secret, else each field by _hide_field."""
+    if _name_says_secret(name):
+        return _hide_all(node, found)
+    if isinstance(node, dict):
+        return {key: _hide_field(key, value, found) for key, value in node.items()}
+    if isinstance(node, list):
+        return [_hide_named(value, name, found) for value in node]
+    return node
+
+
+def _public_config(cfg, found=None):
+    """tools.json as the Tools page gets it: a copy with each value that is or may be a key replaced by _KEEP_SECRET
+    (see _hide_env, _hide_field). The names stay, so the raw editor still shows what is set; found collects the hidden
+    values. A server's tool policies (auto, confirm, deny) are never hidden."""
+    found = [] if found is None else found
+    public = {}
+    for key, value in (cfg or {}).items():
+        if key == "mcpServers" and isinstance(value, dict):
+            servers = {}
+            for name, entry in value.items():
+                if not isinstance(entry, dict):
+                    servers[name] = _hide_all(entry, found)
+                    continue
+                servers[name] = {}
+                for field, item in entry.items():
+                    if field == "tools" and isinstance(item, dict):
+                        servers[name][field] = {tool: policy if policy in _POLICIES else _hide_all(policy, found)
+                                                for tool, policy in item.items()}
+                    elif field == "env":
+                        servers[name][field] = _hide_env(item, found)
+                    elif field == "autostart" and isinstance(item, dict):
+                        servers[name][field] = {part: _hide_env(value, found) if part == "env" else
+                                                _hide_field(part, value, found) for part, value in item.items()}
+                    else:
+                        servers[name][field] = _hide_field(field, item, found)
+            public[key] = servers
+        elif key in _TOP_FIELDS:
+            public[key] = _hide_named(value, key, found)
+        else:
+            public[key] = _hide_all(value, found)       # a field OpenAmika does not read (a save drops it)
+    return public
+
+
+def _hider(cfg=None):
+    """A function that gives a text-bearing part of a Tools answer (a helper's health record or error, the jobs, the
+    log, the dialogue, the result of a click) with each value _public_config hides replaced by "(hidden)" wherever it
+    shows up: a helper may repeat its own key in an error. A header's value is looked for also without its scheme
+    ("Bearer "), since a helper may print the token alone. Values of eight characters or more are looked for: a shorter
+    one would be replaced inside ordinary words and names too (a server's name, "true"). Only parts the page shows and
+    never sends back go through it (the page saves config, the start commands and the notes as it got them)."""
+    found = []
+    _public_config(_config() if cfg is None else cfg, found)
+    texts = set()
+    for value in found:
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            continue
+        text = str(value).strip()
+        texts.update((text, _AUTH_SCHEME.sub("", text).strip()))
+    values = sorted((text for text in texts if len(text) >= 8), key=len, reverse=True)
+
+    def scrub(node):
+        if not values:
+            return node
+        if isinstance(node, dict):
+            return {key: scrub(value) for key, value in node.items()}
+        if isinstance(node, (list, tuple)):
+            return [scrub(value) for value in node]
+        if isinstance(node, str):
+            for value in values:
+                if value in node:
+                    node = node.replace(value, "(hidden)")
+        return node
+    return scrub
+
+
+def _where(path) -> str:
+    """A place in tools.json as an error names it: 'hermes env HERMES_API_KEY' for mcpServers.hermes.env.HERMES_API_KEY."""
+    return " ".join(str(part) for part in (path[1:] if path[:1] == ("mcpServers",) else path))
+
+
+def _restore_secrets(posted, saved, path=(), kept=None):
+    """The posted document with each _KEEP_SECRET put back to the value saved at the same place (the same server name
+    and the same keys under it); kept collects the places. A _KEEP_SECRET with nothing saved there (a renamed server,
+    a key copied from another entry, a new key) is refused: the page never had that value, so a save cannot keep it."""
+    kept = [] if kept is None else kept
+    if isinstance(posted, dict):
+        return {key: _restore_secrets(value, saved.get(key, _MISSING) if isinstance(saved, dict) else _MISSING,
+                                      path + (key,), kept) for key, value in posted.items()}
+    if isinstance(posted, list):
+        return [_restore_secrets(value, saved[index] if isinstance(saved, list) and index < len(saved) else _MISSING,
+                                 path + (index,), kept) for index, value in enumerate(posted)]
+    if posted == _KEEP_SECRET:
+        if saved is _MISSING or saved is None or saved == _KEEP_SECRET:
+            raise ValueError(f"{_where(path)}: there is no saved value to keep (a saved value stays with its server's "
+                             f"name and key). Type the value in place of {_KEEP_SECRET}.")
+        kept.append(path)
+        return copy.deepcopy(saved)
+    return posted
 
 
 def _limits():
@@ -572,10 +770,11 @@ def autostart_config(scfg: dict):
     raw = (scfg or {}).get("autostart")
     if isinstance(raw, str):
         try:
-            parts = shlex.split(raw.strip(), posix=False)
+            parts = shlex.split(raw.strip(), posix=os.name != "nt")
         except ValueError:
             parts = raw.strip().split()
-        parts = [p.strip('"') for p in parts]
+        if os.name == "nt":
+            parts = [p.strip('"') for p in parts]
         raw = {"command": parts[0], "args": parts[1:]} if parts else None
     if not isinstance(raw, dict) or not str(raw.get("command") or "").strip():
         return None
@@ -591,11 +790,13 @@ def launch_path(value: str, command: bool = False) -> str:
     """An autostart path as it is run, by the same rule as launch.py's launch_path (the launcher starts the agents
     first, the brain restarts them): %VARIABLES% expanded (%LOCALAPPDATA%\\hermes\\bin\\hermes.exe), a relative path
     taken from the OpenAmika folder. A bare command name (`hermes`) is left to the PATH."""
-    text = os.path.expandvars(str(value).strip())
+    text = os.path.expanduser(ntpath.expandvars(str(value).strip()))
     if command and not ("/" in text or "\\" in text):
         return text
     if Path(text).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", text) or text.startswith(("\\\\", "//")):
         return text
+    if os.name != "nt":
+        text = text.replace("\\", "/")
     return str(_OPENAMIKA / text)
 
 
@@ -612,9 +813,9 @@ def _starting_record(name: str, rec: dict, now: float) -> dict:
     proc = rec.get("proc")
     if proc is not None and proc.poll() is not None:
         return {"ok": False, "reason": "start_failed", "version": None, "at": now,
-                "detail": f"{rec['cmd']} exited with code {proc.returncode} — see logs/agent-{name}.log"}
+                "detail": f"{rec.get('shown')} exited with code {proc.returncode} — see logs/agent-{name}.log"}
     return {"ok": False, "reason": "starting", "version": None, "at": now,
-            "detail": f"starting {name} ({int(now - float(rec.get('started_at') or now))}s): {rec['cmd']}"}
+            "detail": f"starting {name} ({int(now - float(rec.get('started_at') or now))}s): {rec.get('shown')}"}
 
 
 def start_agent(name: str, scfg: dict, *, force: bool = False):
@@ -636,23 +837,27 @@ def start_agent(name: str, scfg: dict, *, force: bool = False):
             return rec                                  # still coming up
         if rec["attempts"] >= _AUTOSTART_MAX_ATTEMPTS or now - float(rec.get("last") or 0) < _AUTOSTART_MIN_GAP:
             return None
-    cmd = [launch_path(cfg["command"], command=True), *(os.path.expandvars(a) for a in cfg["args"])]
+    cmd = [launch_path(cfg["command"], command=True), *(ntpath.expandvars(a) for a in cfg["args"])]
     rec.update({"attempts": rec["attempts"] + 1, "last": now, "started_at": now, "cmd": " ".join(cmd), "error": None})
     try:
-        log = open(_agent_log_path(name), "ab")
-        log.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} OpenAmika starting {name}: {rec['cmd']}\n".encode("utf-8"))
-        kwargs = dict(cwd=launch_path(cfg["cwd"]) if cfg["cwd"] else None,
-                      env={**os.environ, "PYTHONIOENCODING": "utf-8", **cfg["env"]},
-                      stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
-        if os.name == "nt":
-            kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
-        else:
-            kwargs["start_new_session"] = True
-        rec["proc"] = subprocess.Popen(cmd, **kwargs)
+        with open(_agent_log_path(name), "ab") as log:
+            log.write(f"\n--- {time.strftime('%Y-%m-%d %H:%M:%S')} OpenAmika starting {name}: {rec['cmd']}\n".encode("utf-8", "backslashreplace"))
+            log.flush()
+            kwargs = dict(cwd=launch_path(cfg["cwd"]) if cfg["cwd"] else None,
+                          env={**os.environ, "PYTHONIOENCODING": "utf-8", **cfg["env"]},
+                          stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+            if os.name == "nt":
+                kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            else:
+                kwargs["start_new_session"] = True
+            rec["proc"] = subprocess.Popen(cmd, **kwargs)
         print(f"[tools] {name}: starting agent (pid {rec['proc'].pid}): {rec['cmd']}")
     except Exception as error:
         rec["proc"], rec["error"] = None, f"{type(error).__name__}: {str(error)[:200]}"
         print(f"[tools] {name}: could not start agent: {rec['error']}")
+    # "cmd", the command as run, goes only to the agent's log and the console: a %VARIABLE% in it is expanded from the
+    # brain's environment, which holds brain/.env's keys. The health detail the Tools page shows says it as written.
+    rec["shown"] = " ".join([cfg["command"], *cfg["args"]])
     _AUTOSTART[name] = rec
     _HEALTH[name] = _starting_record(name, rec, now)
     return rec
@@ -673,7 +878,7 @@ def _after_unreachable(name: str, scfg: dict | None, record: dict) -> dict:
     if rec and rec.get("attempts", 0) >= _AUTOSTART_MAX_ATTEMPTS:
         record = dict(record)
         record["reason"] = "start_failed"
-        record["detail"] = (f"{name} did not come up after {rec['attempts']} start attempts ({rec.get('cmd')}) — "
+        record["detail"] = (f"{name} did not come up after {rec['attempts']} start attempts ({rec.get('shown')}) — "
                             f"see logs/agent-{name}.log; press Start to try again")
     return record
 
@@ -1696,13 +1901,15 @@ def _public_job(job: dict) -> dict:
 
 def _status_payload():
     cfg = _config()
+    hide = _hider(cfg)
     servers = {}
     for name, scfg in (cfg.get("mcpServers") or {}).items():
         if not isinstance(scfg, dict):
             continue
         discovered = HUB.tools.get(name, [])
-        tools = [{"name": tool["name"], "description": tool.get("description") or "",
+        tools = [{"name": tool["name"], "description": hide(tool.get("description") or ""),
                   "policy": resolve_policy(scfg, tool["name"], discovered)} for tool in discovered]
+        policies = scfg.get("tools") if isinstance(scfg.get("tools"), dict) else {}
         # a smart-home server held off by the IoT safety statement is off, whatever an older session or probe said
         blocked = IOT_BLOCKED if scfg.get("enabled") and iot_held(name, scfg, cfg) else None
         servers[name] = {
@@ -1710,27 +1917,33 @@ def _status_payload():
             "target": scfg.get("url") or " ".join([str(scfg.get("command") or "")] + [str(a) for a in (scfg.get("args") or [])]),
             "enabled": bool(scfg.get("enabled")),
             "connected": False if blocked else bool(HUB.status.get(name, {}).get("connected")),
-            "error": iot_disclaimer.REQUIRED_MESSAGE if blocked else HUB.status.get(name, {}).get("error"),
-            "health": None if blocked else _HEALTH.get(name),   # agent servers only: {ok, reason, detail, version, at}
+            "error": iot_disclaimer.REQUIRED_MESSAGE if blocked else hide(HUB.status.get(name, {}).get("error")),
+            "health": None if blocked else hide(_HEALTH.get(name)),   # agent servers only: {ok, reason, detail, version, at}
             "autostart": ({k: v for k, v in autostart_config(scfg).items() if k != "env"}
                           if autostart_config(scfg) else None),
             "kind": "agent" if is_agent_server(scfg, discovered) else "mcp",
             "persona_note": str(scfg.get("persona_note") or ""),
             "tools": tools,
-            "policies": scfg.get("tools") or {},
+            # only what a policy can be: any other value written there is the config's to show (as _KEEP_SECRET)
+            "policies": {tool: policy for tool, policy in policies.items() if policy in _POLICIES},
             # smart-home servers need the accepted IoT safety statement; "blocked" = switched on but held off for it
             "iot": iot_disclaimer.is_smart_home(name, scfg),
             "blocked": blocked,
         }
     jobs = sorted((_public_job(j) for j in _JOBS.values()), key=lambda j: j["started"] or 0)
-    # "config" is the raw tools.json: the page's raw editor and every save are built from it, so the
-    # fields the cards do not show (env, cwd, headers) survive a click on the page.
-    return {"ok": True, "enabled": bool(cfg.get("enabled")), "clerk_role": cfg.get("clerk_role") or "surface",
-            "limits": cfg.get("limits") or {}, "servers": servers, "config": cfg,
+    # "config" is tools.json: the page's raw editor and every save are built from it, so the fields the cards do
+    # not show (env, cwd, headers) survive a click on the page. A value that is or may be a key comes as _KEEP_SECRET
+    # (_public_config), and tools/config puts the saved one back. The page's own fields come from that copy too: the
+    # limits as the config shows them, and the clerk role the brain uses.
+    public = _public_config(cfg)
+    role = cfg.get("clerk_role") if cfg.get("clerk_role") in ("surface", "deep", "reflection", "memory_write") else "surface"
+    return {"ok": True, "enabled": bool(cfg.get("enabled")), "clerk_role": role,
+            "limits": public["limits"] if isinstance(public.get("limits"), dict) else {}, "servers": servers,
+            "config": public,
             "iot_disclaimer": iot_disclaimer.status(cfg),
-            "dialogue": list(_DIALOGUE)[-80:],
-            "pending": sorted(_PENDING.values(), key=lambda p: p["ts"]),
-            "jobs": jobs[-20:], "relay_queue": len(_RELAY_QUEUE), "log": list(_LOG)[-50:]}
+            "dialogue": hide(list(_DIALOGUE)[-80:]),
+            "pending": hide(sorted(_PENDING.values(), key=lambda p: p["ts"])),
+            "jobs": hide(jobs[-20:]), "relay_queue": len(_RELAY_QUEUE), "log": hide(list(_LOG)[-50:])}
 
 
 def install_tools(g):
@@ -1758,22 +1971,39 @@ def install_tools(g):
     def tools_config():
         try:
             value = action_request("tools-config")
-            doc = value.get("config")
-            if not isinstance(doc, dict):
+            posted = value.get("config")
+            if not isinstance(posted, dict):
                 raise ValueError("Send {config: {...}} with the full tools.json document.")
+            # A top-level field OpenAmika does not read (the example file's "_readme") is dropped by a save, so a copy
+            # of the document that a page read before that save still has it, hidden, with nothing saved behind it:
+            # leave such a field out here instead of refusing the save for it.
+            posted = {key: item for key, item in posted.items() if key == "mcpServers" or key in _TOP_FIELDS}
+            # what is saved now: each _KEEP_SECRET the page sends back is taken from here (the same place in the file)
+            current = _config()
+            kept = []
+            doc = _restore_secrets(posted, current, kept=kept)
             clerk_role = doc.get("clerk_role") if doc.get("clerk_role") in ("surface", "deep", "reflection", "memory_write") else "surface"
             clean = {"enabled": bool(doc.get("enabled")), "clerk_role": clerk_role,
                      "limits": doc.get("limits") if isinstance(doc.get("limits"), dict) else {},
                      "mcpServers": {}}
+            saved_servers = current.get("mcpServers") if isinstance(current.get("mcpServers"), dict) else {}
             servers = doc.get("mcpServers")
             if isinstance(servers, dict):
                 for name, scfg in servers.items():
                     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", name) or not isinstance(scfg, dict):
                         raise ValueError(f"Invalid server entry: {name!r}")
+                    saved = saved_servers.get(name) if isinstance(saved_servers.get(name), dict) else {}
                     entry = {"enabled": bool(scfg.get("enabled"))}
                     if scfg.get("url"):
                         entry["url"] = str(scfg["url"])
                         if isinstance(scfg.get("headers"), dict):
+                            # a header is sent to the server's URL, so a saved one is kept only for the URL it was saved
+                            # with (an env value goes to a program on this PC and stays with a changed command)
+                            if entry["url"] != saved.get("url") and any(
+                                    path[:2] == ("mcpServers", name) and any(str(part).lower() == "headers" for part in path[2:])
+                                    for path in kept):
+                                raise ValueError(f"{name}: the URL changed, so type its headers again (a saved header "
+                                                 f"is sent only to the URL it was saved with).")
                             entry["headers"] = {str(k): str(v) for k, v in scfg["headers"].items()}
                     else:
                         if not scfg.get("command"):
@@ -1805,7 +2035,6 @@ def install_tools(g):
                     clean["mcpServers"][name] = entry
             # IoT turns on only after the IoT safety statement was accepted (POST /api/build_f/iot/disclaimer); the
             # acceptance on disk is kept as it is, whatever the posted document says about it
-            current = _config()
             if iot_disclaimer.turns_on_iot(clean) and not iot_disclaimer.accepted(current):
                 return jsonify({"ok": False, "code": iot_disclaimer.REQUIRED_CODE,
                                 "error": iot_disclaimer.REQUIRED_MESSAGE}), 409
@@ -1843,7 +2072,7 @@ def install_tools(g):
             HUB.ensure_connected(name, scfg)
             rec = start_agent(name, scfg, force=True)
             _kick_health()
-            return jsonify({"ok": True, "server": name, "health": _HEALTH.get(name),
+            return jsonify({"ok": True, "server": name, "health": _hider()(_HEALTH.get(name)),
                             "started": bool(rec and rec.get("proc") is not None)})
         except PermissionError as error:
             return jsonify({"ok": False, "error": str(error)}), 403
@@ -1852,7 +2081,7 @@ def install_tools(g):
         except IotNotAccepted as error:
             return jsonify({"ok": False, "code": iot_disclaimer.REQUIRED_CODE, "error": str(error)}), 409
         except RuntimeError as error:
-            return jsonify({"ok": False, "error": str(error)}), 502
+            return jsonify({"ok": False, "error": _hider()(str(error))}), 502
 
     @app.route("/api/build_f/tools/test", methods=["POST"])
     def tools_test():
@@ -1867,7 +2096,7 @@ def install_tools(g):
             _connect_fail_until.pop(name, None)
             health = probe_health(name, scfg, force=True)
             return jsonify({"ok": True, "server": name, "kind": "agent" if is_agent_server(scfg, tools) else "mcp",
-                            "health": health,
+                            "health": _hider(cfg)(health),
                             "tools": [{"name": t["name"], "description": t.get("description") or "",
                                        "policy": resolve_policy(scfg, t["name"], tools)} for t in tools]})
         except PermissionError as error:
@@ -1877,7 +2106,7 @@ def install_tools(g):
         except IotNotAccepted as error:
             return jsonify({"ok": False, "code": iot_disclaimer.REQUIRED_CODE, "error": str(error)}), 409
         except RuntimeError as error:
-            return jsonify({"ok": False, "error": str(error)}), 502
+            return jsonify({"ok": False, "error": _hider()(str(error))}), 502
 
     @app.route("/api/build_f/iot/disclaimer", methods=["POST"])
     def iot_disclaimer_accept():
@@ -1923,7 +2152,10 @@ def install_tools(g):
     @app.route("/api/build_f/iot", methods=["GET"])
     def iot_panel():
         """Everything the Smart home panel shows: the server's health, every device with its nickname, note,
-        state, readings and availability, and the pairing/discovery state."""
+        state, readings and availability, and the pairing/discovery state. The panel shows the devices live, so this
+        connects the smart-home server when it is switched on in tools.json, its IoT safety statement is accepted and
+        it is not connected yet (the health loop does the same while the tools layer is on), and asks it only what
+        reads (list_devices, discovery, health). Switching, naming and pairing are the POST routes below."""
         name, scfg = _iot_server()
         consent = iot_disclaimer.status(_config())
         if not name:
@@ -1945,13 +2177,14 @@ def install_tools(g):
             discovery = _iot_call(name, scfg, "discovery")
             health = probe_health(name, scfg)
         except Exception as error:
+            hide = _hider()
             return jsonify({"ok": True, "enabled": True, "connected": False, "server": name, "devices": [], "discovery": None,
-                            "health": _HEALTH.get(name), "iot_disclaimer": consent,
-                            "error": f"{type(error).__name__}: {str(error)[:200]}"})
+                            "health": hide(_HEALTH.get(name)), "iot_disclaimer": consent,
+                            "error": hide(f"{type(error).__name__}: {str(error)[:200]}")})
         listing = [{"friendly_name": fname, **(info if isinstance(info, dict) else {})}
                    for fname, info in devices.items() if not str(fname).startswith(("ok", "error"))]
         listing.sort(key=lambda d: ((d.get("nickname") or d["friendly_name"]).lower()))
-        return jsonify({"ok": True, "enabled": True, "connected": True, "server": name, "health": health,
+        return jsonify({"ok": True, "enabled": True, "connected": True, "server": name, "health": _hider()(health),
                         "devices": listing, "discovery": discovery, "iot_disclaimer": consent})
 
     @app.route("/api/build_f/iot/device", methods=["POST"])
@@ -1985,7 +2218,7 @@ def install_tools(g):
                          "ok": bool(result.get("ok", True)), "result": json.dumps(result, ensure_ascii=False)[:300], "ms": 0,
                          "policy": "manual", "quote": "Smart home panel", "feedback": result.get("feedback")})
             refresh_iot_snapshot(name)                    # a name, note or switch from the panel: she sees it next turn
-            return jsonify({"ok": True, "device": device, "result": result})
+            return jsonify({"ok": True, "device": device, "result": _hider()(result)})
         except PermissionError as error:
             return jsonify({"ok": False, "error": str(error)}), 403
         except ValueError as error:
@@ -1993,7 +2226,7 @@ def install_tools(g):
         except IotNotAccepted as error:
             return jsonify({"ok": False, "code": iot_disclaimer.REQUIRED_CODE, "error": str(error)}), 409
         except Exception as error:
-            return jsonify({"ok": False, "error": f"{type(error).__name__}: {str(error)[:200]}"}), 502
+            return jsonify({"ok": False, "error": _hider()(f"{type(error).__name__}: {str(error)[:200]}")}), 502
 
     @app.route("/api/build_f/iot/pairing", methods=["POST"])
     def iot_pairing():
@@ -2008,7 +2241,7 @@ def install_tools(g):
             seconds = int(value.get("seconds") or 254) if value.get("enable", True) else 0
             result = _iot_call(name, scfg, "permit_join", {"seconds": seconds})
             discovery = _iot_call(name, scfg, "discovery")
-            return jsonify({"ok": True, "result": result, "discovery": discovery})
+            return jsonify({"ok": True, "result": _hider()(result), "discovery": discovery})
         except PermissionError as error:
             return jsonify({"ok": False, "error": str(error)}), 403
         except ValueError as error:
@@ -2016,7 +2249,7 @@ def install_tools(g):
         except IotNotAccepted as error:
             return jsonify({"ok": False, "code": iot_disclaimer.REQUIRED_CODE, "error": str(error)}), 409
         except Exception as error:
-            return jsonify({"ok": False, "error": f"{type(error).__name__}: {str(error)[:200]}"}), 502
+            return jsonify({"ok": False, "error": _hider()(f"{type(error).__name__}: {str(error)[:200]}")}), 502
 
     @app.route("/api/build_f/tools/approve", methods=["POST"])
     def tools_approve():
@@ -2032,7 +2265,8 @@ def install_tools(g):
                 arguments = {"job": job["job"], "text": str(value.get("text") or ""),
                              "approval_id": str(pending.get("id") or ""), "approved": bool(value.get("approved", True))}
                 text, ok = _job_control(job, "answer", arguments, job.get("turn_id", ""), quote="Tools page")
-                return jsonify({"ok": ok, "result": text[:500], "job": _public_job(job)})
+                hide = _hider()
+                return jsonify({"ok": ok, "result": hide(text[:500]), "job": hide(_public_job(job))})
             pid = value.get("id")
             entry = _PENDING.pop(pid, None)
             if entry is None:
@@ -2051,7 +2285,7 @@ def install_tools(g):
             user = _user_name()
             _relay(f"（{user}刚在 Tools 页面批准了，你替他做了{entry['server']}的{entry['tool']}；结果在下面的工具执行记录里，用你自己的话告诉他）",
                    f"[工具执行记录] {entry['server']}__{entry['tool']} {json.dumps(entry['arguments'], ensure_ascii=False)} → {'成功' if not is_error else '失败'}：{snip}")
-            return jsonify({"ok": True, "result": snip, "is_error": is_error})
+            return jsonify({"ok": True, "result": _hider()(snip), "is_error": is_error})
         except PermissionError as error:
             return jsonify({"ok": False, "error": str(error)}), 403
         except ValueError as error:
@@ -2059,7 +2293,7 @@ def install_tools(g):
         except IotNotAccepted as error:
             return jsonify({"ok": False, "code": iot_disclaimer.REQUIRED_CODE, "error": str(error)}), 409
         except RuntimeError as error:
-            return jsonify({"ok": False, "error": str(error)}), 502
+            return jsonify({"ok": False, "error": _hider()(str(error))}), 502
 
     @app.route("/api/build_f/tools/dismiss", methods=["POST"])
     def tools_dismiss():
@@ -2091,7 +2325,8 @@ def install_tools(g):
                 text, ok = _job_control(job, "answer", {"job": job["job"], "text": answer}, job.get("turn_id", ""), quote="Tools page")
             else:
                 raise ValueError("action must be stop or answer.")
-            return jsonify({"ok": ok, "result": text[:500], "job": _public_job(job)})
+            hide = _hider()
+            return jsonify({"ok": ok, "result": hide(text[:500]), "job": hide(_public_job(job))})
         except PermissionError as error:
             return jsonify({"ok": False, "error": str(error)}), 403
         except ValueError as error:

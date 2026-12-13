@@ -6,6 +6,7 @@ import time
 
 from mcp.server.fastmcp import FastMCP
 
+from .adapters.base import shown_url
 from .jobs import JobStore
 
 
@@ -74,7 +75,10 @@ def build_server(adapter, store: JobStore | None = None, settle_s: float = 1.5) 
         try:
             doc = adapter.health()
         except Exception as error:
-            doc = {"ok": False, "reason": "error", "detail": f"{type(error).__name__}: {str(error)[:200]}"}
+            # the brain shows the detail on the Tools page: the agent's address only as shown_url gives it
+            text, base = str(error), str(getattr(adapter, "base", "") or "")
+            text = text.replace(base, shown_url(base)) if base else text
+            doc = {"ok": False, "reason": "error", "detail": f"{type(error).__name__}: {text[:200]}"}
         doc = dict(doc or {})
         doc.setdefault("ok", False)
         doc.setdefault("reason", "ok" if doc["ok"] else "error")

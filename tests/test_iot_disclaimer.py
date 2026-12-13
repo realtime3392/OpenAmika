@@ -29,6 +29,7 @@ for _path in (ROOT / "brain", ROOT / "tests"):
 
 import f_tools  # noqa: E402
 import iot_disclaimer  # noqa: E402  (brain/iot_disclaimer.py: the version and the rules)
+import pet_window  # noqa: E402  (speech/pet_window.py: is_local, who may ask)
 from test_wipe_proxy import SOURCE, FakeHTTP, HTTPException, Request, Response, Session  # noqa: E402
 
 VERSION = iot_disclaimer.IOT_DISCLAIMER_VERSION
@@ -279,7 +280,7 @@ def test_acceptance_needs_the_ticked_box_the_current_version_and_the_page(brain)
         response = brain.post("/api/build_f/iot/disclaimer", "iot-disclaimer", body)
         assert response.status_code == 400, body
     assert brain.post("/api/build_f/iot/disclaimer", "iot-disclaimer", {"accept": True, "version": VERSION},
-                      Origin="http://evil.test").status_code == 403
+                      Origin="http://pages.example").status_code == 403
     assert brain.post("/api/build_f/iot/disclaimer", "tools-config", {"accept": True, "version": VERSION}).status_code == 403
     assert brain.disk() is None
 
@@ -399,7 +400,7 @@ def test_an_approval_for_a_held_server_keeps_waiting(brain):
 SPEECH_FUNCTIONS = {"_build_f_session_busy", "_build_f_control", "build_f_tools_config", "build_f_tools_test",
                     "build_f_tools_start", "build_f_iot_device", "build_f_iot_pairing", "build_f_iot_disclaimer",
                     "build_f_iot_disclaimer_accept", "_iot_refusal", "_iot_config_gate", "_iot_server_gate",
-                    "_iot_use_gate", "_iot_accept_gate"}
+                    "_iot_use_gate", "_iot_accept_gate", "_tools_this_pc_only"}
 
 
 @pytest.fixture
@@ -411,7 +412,8 @@ def gateway(tmp_path):
     http = FakeHTTP()
     http.get = http.post
     ns = {"asyncio": asyncio, "json": json, "aiohttp": http, "Request": Request, "HTTPException": HTTPException,
-          "_dialog_sessions": set(), "_wipe_in_progress": False, "HANE_URL": "http://127.0.0.1:5201", "IOT_DISCLAIMER": rules}
+          "_dialog_sessions": set(), "_wipe_in_progress": False, "HANE_URL": "http://127.0.0.1:5201", "IOT_DISCLAIMER": rules,
+          "pet_window": pet_window}                                    # who may ask: the real rule
     nodes = []
     for node in ast.parse(SOURCE.read_text(encoding="utf-8")).body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in SPEECH_FUNCTIONS:
@@ -427,8 +429,13 @@ def gateway(tmp_path):
                            write=lambda doc: path.write_text(json.dumps(doc), "utf-8"))
 
 
-def control(action, body):
-    return Request(body=json.dumps(body).encode(), headers={"x-build-f-action": action})
+def control(action, body, client="127.0.0.1", host="localhost:53000", scheme="http", extra=None):
+    """The Tools page's request as the gateway sees it: from a page on this PC unless told otherwise."""
+    request = Request(origin=f"{scheme}://{host}", body=json.dumps(body).encode(),
+                      headers={"x-build-f-action": action, "host": host, **(extra or {})})
+    request.url = SimpleNamespace(scheme=scheme, netloc=host)
+    request.client = SimpleNamespace(host=client)
+    return request
 
 
 def refused(gateway, fn, request):
@@ -499,6 +506,38 @@ def test_gateway_keeps_the_panel_test_and_start_off_too(gateway):
     gateway.http.response = Response(data={"ok": True, "server": "hermes", "kind": "agent", "tools": [], "health": None})
     asyncio.run(gateway.ns["build_f_tools_test"](control("tools-test", {"server": "hermes"})))   # other servers: as before
     assert len(gateway.http.calls) == 1
+
+
+HELPER_ROUTES = (("build_f_tools_config", "tools-config", {"config": tools_doc(iot_enabled=False)}),
+                 ("build_f_tools_test", "tools-test", {"server": "hermes"}),
+                 ("build_f_tools_start", "tools-start", {"server": "hermes"}))
+
+
+def test_a_device_on_the_tailnet_cannot_set_up_test_or_start_a_helper(gateway):
+    """tools.json names the program each helper runs, Test and Start run it: a phone on the Tailscale address (as
+    uvicorn hands its request on from Tailscale Serve), a tunnel on this PC, or a name that is not this PC's gets 403,
+    and nothing reaches the brain."""
+    tailnet = dict(client="100.101.102.103", host="pc.tail1234.ts.net:8447", scheme="https",
+                   extra={"x-forwarded-for": "100.101.102.103", "x-forwarded-proto": "https",
+                          "x-forwarded-host": "pc.tail1234.ts.net:8447", "tailscale-user-login": "someone@example.com"})
+    tunnel = dict(extra={"x-forwarded-for": "203.0.113.9"})
+    for fn, action, body in HELPER_ROUTES:
+        for where in (tailnet, tunnel, dict(host="its-own-name.example:53000"), dict(client="192.168.1.20")):
+            error = refused(gateway, fn, control(action, body, **where))
+            assert error.status_code == 403, (fn, where)
+            assert error.detail == "Helpers can be set up and started only on the PC OpenAmika runs on."
+    assert gateway.http.calls == []
+
+
+def test_this_pcs_own_page_still_sets_up_tests_and_starts_helpers(gateway):
+    gateway.http.response = Response(data={"ok": True, "server": "hermes", "kind": "agent", "tools": [], "health": None,
+                                           "started": True, "enabled": True, "servers": {}})
+    for fn, action, body in HELPER_ROUTES:
+        for host in ("localhost:53000", "127.0.0.1:53000", "[::1]:53000"):
+            result = asyncio.run(gateway.ns[fn](control(action, body, host=host)))
+            assert result["ok"] is True, (fn, host)
+    assert len(gateway.http.calls) == 9
+    assert {url.rsplit("/", 1)[1] for url, _ in gateway.http.calls} == {"config", "test", "start"}
 
 
 def test_a_brain_refusal_with_a_code_reaches_the_page_as_a_structured_detail(gateway):

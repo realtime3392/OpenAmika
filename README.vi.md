@@ -17,7 +17,8 @@ với Ollama. Một bản lưu trữ sẵn đang chạy tại [mekahime.com/amik
 [![GitHub](https://img.shields.io/badge/GitHub-zeekk0%2FOpenAmika-181717?logo=github)](https://github.com/zeekk0/OpenAmika)
 [![Release](https://img.shields.io/github/v/release/zeekk0/OpenAmika?logo=github&color=d8b4e2)](https://github.com/zeekk0/OpenAmika/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-43b581)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20(Linux%20untested)-0078D6?logo=windows&logoColor=white)](#những-gì-bạn-cần)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D6)](README.md#linux-ubuntu-and-arch)
+[![linux-check](https://github.com/zeekk0/OpenAmika/actions/workflows/linux-check.yml/badge.svg?branch=main)](https://github.com/zeekk0/OpenAmika/actions/workflows/linux-check.yml)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/release/python-3119/)
 
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-MekaHime%2FMekaHime__Amika-ffcc4d)](https://huggingface.co/MekaHime/MekaHime_Amika)
@@ -49,7 +50,11 @@ và viết câu trả lời, chạy theo một trong hai cách:
 
 - **Bán cục bộ (khuyên dùng)**: qua [OpenRouter](https://openrouter.ai) bằng key của chính bạn. Trong hầu hết các
   trường hợp, đây là lựa chọn tốt hơn: cô ấy dùng các mô hình đã được kiểm thử cùng cô ấy, trả lời nhanh, và chỉ tốn
-  vài đô la mỗi tháng (khoảng $1.50 nếu bạn trò chuyện 30 lượt mỗi ngày, khoảng $5 nếu 100 lượt mỗi ngày).
+  vài đô la mỗi tháng (khoảng $1.50 nếu bạn trò chuyện 30 lượt mỗi ngày, khoảng $5 nếu 100 lượt mỗi ngày). OpenRouter
+  nhận văn bản lời bạn nói, phần trí nhớ mà lượt đó cần và mô tả hình ảnh từ camera; các nhà cung cấp của OpenRouter có
+  được lưu hay dùng chúng để huấn luyện hay không là do [cài đặt quyền riêng tư](https://openrouter.ai/settings/privacy)
+  trong tài khoản OpenRouter của bạn quyết định. Mỗi mô hình của cô ấy chỉ dùng một nhà cung cấp cố định: nếu cài đặt
+  loại nhà cung cấp đó ra, mô hình ấy sẽ trả lời lỗi cho đến khi bạn chọn mô hình khác ở Setup → Brain.
 - **Hoàn toàn cục bộ**: trên PC của bạn với [Ollama](https://ollama.com). Hãy dùng mô hình từ **27B tham số trở
   lên**; **70B trở lên** cho trải nghiệm đầy đủ và đáng tin cậy. Mô hình nhỏ hơn 27B có thể rất tệ: cô ấy mất đi
   tính cách của mình, quên những gì bạn đã nói và làm hỏng định dạng câu trả lời. Mô hình cục bộ cũng chậm hơn: mọi
@@ -117,7 +122,7 @@ giữ nguyên tên, thành phố và các chỉnh sửa của bạn), rồi ch�
 | `Python 3.11 was not found` | Cài đặt Python 3.11 (tích chọn "Add python.exe to PATH"), mở một cửa sổ PowerShell mới và chạy lại quá trình cài đặt. |
 | `!! voice MekaHime_Amika  not downloaded: her license was not accepted` | Chạy lại `envs\brain\Scripts\python.exe scripts\setup_tts.py` rồi gõ `yes`. |
 | `!! voice MekaHime_Amika  Hugging Face refused the download (HTTP 401)` | Các file của cô ấy chưa được công khai, hoặc `HF_TOKEN` của bạn sai. Đặt một read token lấy từ [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) trong cùng cửa sổ (`$env:HF_TOKEN = "hf_..."`) rồi chạy lại lệnh. |
-| `download failed after 4 tries` hoặc `Check the internet connection` | Chạy lại cùng lệnh đó: nó sẽ tiếp tục từ chỗ đã dừng. Nếu mạng của bạn không truy cập được huggingface.co, hãy đặt `$env:HF_ENDPOINT` thành một Hugging Face mirror trước; mọi file vẫn được kiểm tra. |
+| `download failed after 4 tries` hoặc `Check the internet connection` | Chạy lại cùng lệnh đó: nó sẽ tiếp tục từ chỗ đã dừng. Nếu mạng của bạn không truy cập được huggingface.co, hãy đặt `$env:HF_ENDPOINT` thành một Hugging Face mirror trước; mọi file vẫn được kiểm tra với mã SHA-256 mà OpenAmika đã cố định cho nó (ngoại lệ là model bạn tự chọn trong `settings.json`: model đó không được cố định). |
 | `does not see the GPU (CUDA)` | Cập nhật driver NVIDIA rồi chạy lại quá trình cài đặt. Nếu không có card NVIDIA: `powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1 --cpu`. |
 | `The filename or extension is too long` | Đường dẫn thư mục quá dài đối với Windows: chuyển OpenAmika sang một thư mục đường dẫn ngắn như `C:\OpenAmika` rồi chạy cài đặt ở đó. |
 | `settings.json not found` | Chạy `powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1` trước. |
@@ -130,9 +135,22 @@ giữ nguyên tên, thành phố và các chỉnh sửa của bạn), rồi ch�
 | Khi dùng Ollama, cô ấy trả lời rất chậm | Nếu `ollama ps` hiển thị tỉ lệ CPU/GPU thay vì `100% GPU`, nghĩa là mô hình không vừa trong bộ nhớ video cùng với cô ấy. Với `100% GPU`, việc trả lời chậm sau khi bạn ngắt lời cô ấy, hoặc trong lúc cô ấy lưu trí nhớ hay suy ngẫm, là bình thường đối với mô hình cục bộ. Xem [Mô hình ngôn ngữ nào?](#mô-hình-ngôn-ngữ-nào). |
 | Thẻ của một trợ lý trên trang Tools bị đỏ, hoặc cô ấy nói không kết nối được tới Hermes hay nanoMuse | Chạy `envs\brain\Scripts\python.exe launch.py --check` và xem các dòng `agent` và `hermes key`; ý nghĩa và cách sửa của từng thông báo đều có trong [docs/TOOLS.md](docs/TOOLS.md#when-it-does-not-work). |
 
-Mỗi thành phần đều ghi log vào `logs\`. Với bất kỳ vấn đề nào khác, hãy hỏi trên
-[Discord](https://discord.gg/mekahime) hoặc mở một
-[issue](https://github.com/zeekk0/OpenAmika/issues). Bạn đang dùng AI coding agent? Hãy trỏ nó tới
+**Những gì thay đổi khi bạn cập nhật.** Các trang của cô ấy trả lời tại `localhost` và `127.0.0.1` trên PC này, và
+qua Tailscale thông qua Tailscale Serve chạy https, như cách `Tailscale_Serve_OpenAmika.bat` thiết lập (ánh xạ tạo bằng
+`tailscale serve --http` sẽ không được trả lời). Reverse proxy của riêng bạn, hay bất kỳ tên nào khác, cần ghi tên đó
+vào `OPENAMIKA_ALLOWED_HOSTS` ([speech/README.md](speech/README.md) có hướng dẫn). Script của riêng bạn gửi POST tới
+dịch vụ Discord và Telegram của cô ấy (cổng 5215) phải gửi kèm header `X-Build-F-Action: messengers` và phần thân
+JSON, nếu không sẽ nhận về `403` hoặc `415` ([docs/MESSENGERS.md](docs/MESSENGERS.md)). Trang Tools hiển thị key của
+các trợ lý dưới dạng `__OPENAMIKA_KEEP_SECRET__` (lưu lại vẫn giữ nguyên key), và tệp zip chẩn đoán bỏ đi những gì cô
+ấy nghe và nói.
+
+Mỗi thành phần đều ghi log vào `logs\`. Với bất kỳ vấn đề nào khác, hãy chạy
+`envs\brain\Scripts\python.exe launch.py --diagnose`: lệnh này tạo một tệp zip trong `logs\` (kết quả kiểm tra khi khởi
+động, phần cuối của mỗi log, cài đặt đã bỏ key, phiên bản, dung lượng đĩa trống và bộ nhớ GPU). Hãy đính kèm nó khi hỏi
+trên [Discord](https://discord.gg/mekahime) hoặc mở một [issue](https://github.com/zeekk0/OpenAmika/issues). Tệp zip
+bỏ đi những gì cô ấy nghe, những gì cô ấy nói và những gì người khác nhắn cho cô ấy, nhưng log vẫn có thể chứa thông
+tin cá nhân (tên, địa điểm, thư mục): hãy đọc lại trước khi đăng công khai, hoặc gửi riêng. Bạn đang dùng AI coding
+agent? Hãy trỏ nó tới
 [README_IF_YOU_ARE_AI_AGENT.md](README_IF_YOU_ARE_AI_AGENT.md).
 
 ## Tiện ích bổ sung
@@ -150,7 +168,11 @@ Mỗi thành phần đều ghi log vào `logs\`. Với bất kỳ vấn đề n�
   van nước hay bất cứ thứ gì có thể gây hại.
 - **Nhắn tin cho cô ấy** qua Discord hoặc Telegram ([docs/MESSENGERS.md](docs/MESSENGERS.md)).
 - **Điện thoại của bạn**: `Tailscale_Serve_OpenAmika.bat` giúp bạn truy cập cô ấy trên các thiết bị của mình qua
-  [Tailscale](https://tailscale.com).
+  [Tailscale](https://tailscale.com) (Tailscale Serve chạy https; ánh xạ http thường do bạn tự tạo sẽ không được trả
+  lời, và hãy để Tailscale Funnel tắt cho cổng của cô ấy, xem [speech/README.md](speech/README.md)). Từ một thiết bị
+  ở đó, bạn không thể thiết lập, kiểm tra hay khởi động các trợ lý của cô ấy (hãy làm việc đó trên PC này); mọi thứ
+  khác mà các trang của cô ấy có đều làm được từ đó, kể cả chấp nhận tuyên bố an toàn nhà thông minh và phê duyệt yêu
+  cầu của một trợ lý, và cả hai việc này đều có thể khởi động một trợ lý đã được thiết lập sẵn trên PC này.
 
 ## Các trợ lý của cô ấy: Hermes và nanoMuse
 

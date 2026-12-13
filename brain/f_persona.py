@@ -109,11 +109,19 @@ def _active_stage_index(scenes) -> int:
     return min(2, max(0, len(stages) - 1)) if stages else -1
 
 
-def _write_atomic(path: Path, content: str):
+def _write_atomic(path: Path, content: str, private: bool = False):
+    """private (brain/.env, which holds the keys): on Linux and macOS only its owner may read it, whatever the umask
+    and whoever else can read her folder. On Windows the file is written as before (the folder's own permissions)."""
     tmp = path.with_suffix(path.suffix + ".tmp")
     # newline="" — no \n→os.linesep translation; content may already carry \r\n,
     # and text-mode writing on Windows would double it into \r\r\n.
-    with open(tmp, "w", encoding="utf-8", newline="") as f:
+    if private and os.name != "nt":
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.fchmod(fd, 0o600)                # a .tmp an earlier run left keeps its own mode otherwise
+        handle = os.fdopen(fd, "w", encoding="utf-8", newline="")
+    else:
+        handle = open(tmp, "w", encoding="utf-8", newline="")
+    with handle as f:
         f.write(content)
     os.replace(tmp, path)
 
@@ -382,7 +390,7 @@ def install_persona(g):
                     break
             if not replaced:
                 lines.append(f"OPENROUTER_API_KEY={key}")
-            _write_atomic(env_path, "\n".join(lines) + "\n")
+            _write_atomic(env_path, "\n".join(lines) + "\n", private=True)
             # applied now, no restart: every OpenRouter call (f_roles.client, the settlement worker) reads the key
             # from the environment when it is made; a key cached in the brain's globals would shadow it
             os.environ["OPENROUTER_API_KEY"] = key

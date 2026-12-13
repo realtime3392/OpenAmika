@@ -1,0 +1,42 @@
+{
+  "_readme": "The two Hugging Face models OpenAmika downloads by default, each at a pinned commit, with [size in bytes, SHA-256] of every file its loader reads: BAAI/bge-m3 (her memory's embedder, brain/embed_server.py: the files sentence-transformers reads; not the ONNX copy, the ColBERT and sparse heads or the pictures of its model card) and Qwen/Qwen3-VL-2B-Instruct (her eyes, vision/vlm_service.py: the files transformers reads for its processor and model; not the model card or .gitattributes). Files no loader reads are not downloaded; their names are under unread, since another program may have fetched them into the same folder, where they stay. Any other file or folder found there (but the .part file of a download in progress, and what Finder or Explorer writes into a folder) is moved out of that folder before the model loads, into models--<org>--<name>/openamika-set-aside/<revision>/ (moved, not deleted: the cache is shared with other programs; huggingface_hub's cache listing does not count that folder), since a loader may read it as part of the model (a model.safetensors or a processor_config.json that a mirror served under the commit, say). A file at a path of this list whose bytes are not the listed ones is deleted and downloaded again (a link there is removed, not what it points at). A check (setup_core.py --check, embed_server.py --check, or a start with HF_HUB_OFFLINE set) writes nothing, not even its ledger of the hashes made: it names what it found, and the model does not load. scripts/setup_core.py downloads the pinned files from <repo>/resolve/<revision>/<path> (or the mirror HF_ENDPOINT names) into the Hugging Face cache, models--<org>--<name>/snapshots/<revision>/, and checks each one against this list; the two services load exactly that folder, offline, and download what is missing the same way. A model chosen in settings.json instead (another embedder.model or vision.model) is not pinned: it comes from its repository's main branch; one named like a model here in another case (the Hub takes it for the same repository), or with a space or a slash around it, is the pinned model. To move a model to a newer commit, list its files with https://huggingface.co/api/models/<repo>/revision/<commit>?blobs=true (lfs.sha256 is the SHA-256 of a large file; hash the small ones after downloading them at that commit) and replace its block: the files its loader reads under files, every other file of that listing under unread.",
+  "models": {
+    "BAAI/bge-m3": {
+      "revision": "5617a9f61b028005a4858fdac845db406aefb181",
+      "files": {
+        "1_Pooling/config.json": [191, "e54c164a07274f2eb45bb724f54a79d1efcc90c41573887cd9a29aeee0597352"],
+        "README.md": [15822, "0b81ccf9134e5874d620a86e6905062ea999e779c34eb1a7e65eaeb7fe00e450"],
+        "config.json": [687, "26159e7ad065073448460117eb24b7a4572f6f4e78eadff65dc0a11c052449fa"],
+        "config_sentence_transformers.json": [123, "1eef72430e7194a1e59680e635aed81ffa083f05668dbc5bb1c56c04c0999c38"],
+        "modules.json": [349, "84e40c8e006c9b1d6c122e02cba9b02458120b5fb0c87b746c41e0207cf642cf"],
+        "pytorch_model.bin": [2271145830, "b5e0ce3470abf5ef3831aa1bd5553b486803e83251590ab7ff35a117cf6aad38"],
+        "sentence_bert_config.json": [54, "eb9b44b13c0f52a3b3685c3b1cbdea1ba8b04bea123b98f61610048940776eb1"],
+        "sentencepiece.bpe.model": [5069051, "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865"],
+        "special_tokens_map.json": [964, "8c785abebea9ae3257b61681b4e6fd8365ceafde980c21970d001e834cf10835"],
+        "tokenizer.json": [17098108, "21106b6d7dab2952c1d496fb21d5dc9db75c28ed361a05f5020bbba27810dd08"],
+        "tokenizer_config.json": [444, "a62b2b6784f990259fddef5f16388693a8043be4f69179e6a5257eeb3f9abac4"]
+      },
+      "unread": [".gitattributes", "colbert_linear.pt", "imgs/.DS_Store", "imgs/bm25.jpg", "imgs/long.jpg",
+                 "imgs/miracl.jpg", "imgs/mkqa.jpg", "imgs/nqa.jpg", "imgs/others.webp", "long.jpg",
+                 "onnx/Constant_7_attr__value", "onnx/config.json", "onnx/model.onnx", "onnx/model.onnx_data",
+                 "onnx/sentencepiece.bpe.model", "onnx/special_tokens_map.json", "onnx/tokenizer.json",
+                 "onnx/tokenizer_config.json", "sparse_linear.pt"]
+    },
+    "Qwen/Qwen3-VL-2B-Instruct": {
+      "revision": "89644892e4d85e24eaac8bacfd4f463576704203",
+      "files": {
+        "chat_template.json": [5502, "6f8a6a55027e3da5160105556cda5dd69f6423f1c32645f6730d32de7773d0c4"],
+        "config.json": [1505, "bec4b3d446efa05807365c9e1cec03ac590836879d02f3a6da879971154bdd3b"],
+        "generation_config.json": [269, "1e241830b48b397cb0900101421df5450baddc7adf01e5fc86b5615865f3bae4"],
+        "merges.txt": [1671839, "599bab54075088774b1733fde865d5bd747cbcc7a547c5bc12610e874e26f5e3"],
+        "model.safetensors": [4255140312, "7de1838c87a5349b016c26a1c3f7d2bc400a3d485f95ef39a7059ffd734977a0"],
+        "preprocessor_config.json": [390, "27225450ac9c6529872ee1924fcb0962ff5634834f817040f444118116f4e516"],
+        "tokenizer.json": [7032403, "a5d85b6dcc535e6b93115a9ef287e6132fdbf30270da6218194ba742261173c7"],
+        "tokenizer_config.json": [10868, "c2da771801886ad9ae98181793ffd3dfb7f1af30f6f7c6a4e15d7dbba52e2399"],
+        "video_preprocessor_config.json": [385, "7768af27c1fafa9cc9011c1dc20067e03f8915e03b63504550e11d5066986d13"],
+        "vocab.json": [2776833, "ca10d7e9fb3ed18575dd1e277a2579c16d108e32f27439684afa0e10b1440910"]
+      },
+      "unread": [".gitattributes", "README.md"]
+    }
+  }
+}

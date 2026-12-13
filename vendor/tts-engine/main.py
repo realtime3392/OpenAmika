@@ -36,6 +36,17 @@ Requests are spoken one at a time, in the order they arrive; a request's sentenc
 interleaved with another request's. When a client disconnects, its requests that have not started
 (and the sentences not yet spoken) are dropped.
 
+Socket.IO is served over WebSocket only: a client connects with ``transports=["websocket"]`` (python-socketio;
+``transports: ["websocket"]`` for socket.io-client), and HTTP long-polling, with its JSONP form, is not served.
+
+Listening on this computer only (the default ``--host 127.0.0.1``, or another loopback address), it answers
+only requests that name it ``localhost``, ``127.0.0.1``, ``[::1]`` or that address, Socket.IO included: a web
+page that makes its own name lead to 127.0.0.1 (DNS rebinding) gets 400. ``--host 0.0.0.0``, ``::`` or this
+PC's address on a network opens it to other machines on purpose: they name it as they like, so ``/``, ``/ping``,
+``/api/characters`` and ``/api/health`` answer any request that reaches the port without an Origin header, and a
+request that carries one gets 403 unless ``--cors``; a browser adds one to every WebSocket handshake and POST, so
+no web page gets onto its Socket.IO. A host name given as ``--host`` keeps the name check.
+
     python main.py --port 8002 --host 127.0.0.1 [--device auto|cuda|cuda:1|cpu|mps] [--no-half]
 """
 from __future__ import annotations
@@ -48,6 +59,7 @@ import gc
 import hashlib
 import inspect
 import io
+import ipaddress
 import json
 import logging
 import math
@@ -69,6 +81,7 @@ from concurrent.futures import Executor, Future
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
 ENGINE_DIR = Path(__file__).resolve().parent
 SERVER_NAME = "OpenAmika voice server (a MekaHime build of GPT-SoVITS)"
@@ -1393,6 +1406,31 @@ def parse_job(data: Any) -> Job:
                opts=opts, skipped=len(segs) - len(spoken), notes=notes)
 
 
+LOCAL_NAMES = ("localhost", "127.0.0.1", "::1")    # this computer's own names for the server
+
+
+def own_names(bind: str) -> Optional[tuple[str, ...]]:
+    """The names a request may give the server started with --host `bind`: this computer's own and, for another
+    loopback address (127.0.0.2), that address too. None for an address that other machines reach (0.0.0.0, ::,
+    this PC's address on a network): opened to them on purpose, it answers any name. A --host that is not an
+    address (localhost, a host name) keeps the name check, so a spelling read the wrong way never turns it off."""
+    bind = bind.strip().lower()
+    try:
+        loopback = ipaddress.ip_address(bind).is_loopback
+    except ValueError:
+        return LOCAL_NAMES
+    return (*LOCAL_NAMES, bind) if loopback else None
+
+
+def local_name(host: Optional[str], names: tuple[str, ...] = LOCAL_NAMES) -> bool:
+    """A request's Host header gives one of the server's own names. A page from another site can make its own name
+    lead to 127.0.0.1 (DNS rebinding) and so reach the port, but the name it sends is still its own."""
+    try:
+        return bool(host) and urlsplit("//" + host).hostname in names
+    except ValueError:                  # a malformed name, such as "[::1"
+        return False
+
+
 class Server:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -1565,8 +1603,11 @@ class Server:
         if self.args.character and self.args.character not in self.speakers:
             LOG.error("--character %s not found; have %s", self.args.character, ", ".join(self.speakers))
             return 2
+        # WebSocket only: every client (the speech gateway's, setup_tts.py's self-test) connects with
+        # transports=["websocket"], and HTTP long-polling, with its JSONP form, is not served
         self.sio = socketio.AsyncServer(async_mode="aiohttp", cors_allowed_origins="*" if self.args.cors else None,
-                                        max_http_buffer_size=16 * 1024 * 1024, logger=False, engineio_logger=False)
+                                        max_http_buffer_size=16 * 1024 * 1024, logger=False, engineio_logger=False,
+                                        transports=["websocket"])
 
         @self.sio.on("connect")
         async def _on_connect(sid: str, _environ: Any, _auth: Any = None) -> None:
@@ -1598,7 +1639,25 @@ class Server:
             return web.Response(text=f"{SERVER_NAME} {SERVER_VERSION}: GET /ping, /api/characters, /api/health; "
                                      "Socket.IO event tts_request_gateway\n")
 
-        app = web.Application()
+        # the names its callers may use while it listens on this computer only; None once --host opens it to other
+        # machines (0.0.0.0), which name it as they like
+        names = own_names(self.args.host)
+
+        @web.middleware
+        async def no_web_pages(request: web.Request, handler: Callable) -> web.StreamResponse:
+            # Listening here only, its callers (the speech gateway, the launcher, setup_tts.py) name it 127.0.0.1 or
+            # localhost; Socket.IO's own check lets in a page whose Origin matches the Host it sent, so a rebound name
+            # is turned away first. request.host is not used: with no Host header it gives this computer's name.
+            if names is not None and not local_name(request.headers.get("Host"), names):
+                return web.Response(status=400, text="This server answers only to this computer's own names "
+                                                     "(localhost, 127.0.0.1).\n")
+            # Open to other machines, any name reaches it, a rebound one too. Its programs send no Origin, while a
+            # browser adds one to every WebSocket handshake and POST: those are refused, unless --cors lets pages in.
+            if names is None and "Origin" in request.headers and not self.args.cors:
+                return web.Response(status=403, text="Requests from web pages are refused (--cors allows them).\n")
+            return await handler(request)
+
+        app = web.Application(middlewares=[no_web_pages])
         self.sio.attach(app)
         app.router.add_get("/ping", ping)
         app.router.add_get("/api/characters", characters)

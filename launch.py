@@ -3,13 +3,16 @@
   python launch.py                 grace cleanup → pre-flight → services → components → browser
   python launch.py --check         validate config, environments, imports and files; start nothing
                                    (one OK / -- / !! line per check, then "result: ready" or what to fix)
+  python launch.py --stop          stop this folder's running OpenAmika stack
+  python launch.py --is-running    check whether this folder's stack is running (exit 0 stopped, 1 running, 2 error)
   python launch.py --no-browser    same as the default, without opening the web UI
   python launch.py --pet           same, with her desktop pet window (pet.py: only her, transparent, always on top)
                                    instead of the web UI in the browser; needs pywebview (brain/requirements-pet.txt)
   python launch.py --wipe-memory   wipe her memory, backup first (Setup → Wipe memory, for scripts): through the
                                    running stack, or on disk when she is not running; --force stops what she is doing
   python launch.py --diagnose      one zip in logs/ for a help request: the pre-flight report, the last 200 lines of
-                                   each log, settings.json without keys, Python/driver versions, free disk and GPU memory
+                                   each log (without what she heard, said or was sent), settings.json without keys,
+                                   Python/driver versions, free disk and GPU memory
 
 The console is a single dashboard that redraws in place: one row per service. A spinning marker means
 it is still launching, or up and working right now (its log is moving); a steady light means it is idle
@@ -43,11 +46,13 @@ import errno
 import importlib.util
 import ipaddress
 import json
+import ntpath
 import os
 import platform
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -60,7 +65,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
@@ -71,6 +76,8 @@ PREFLIGHT = LOGS / 'preflight.json'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 CORE_SCRIPTS = ('launch.py', 'brain/webui.py', 'speech/api.py', 'brain/embed_server.py', 'vision/vlm_service.py',
                 'messengers/service.py', 'pet.py')
+PET_APPARMOR_SCRIPT = 'scripts/pet_apparmor.sh'  # Linux: pet.py's way under her AppArmor profile (APPARMOR_SCRIPT)
+PROC = Path('/proc')
 AGENT_HEALTH = {'hermes': ('HERMES_URL', '/health'), 'nanomuse': ('NANOMUSE_URL', '/api/health')}
 # the smart-home chain is several processes but one thing to the person: one row, one light
 IOT_SERVICES = ('mqtt', 'zigbee2mqtt')
@@ -116,7 +123,7 @@ def log(text):
     shows only the present state."""
     try:
         LOGS.mkdir(exist_ok=True)
-        with open(LOGS / 'launcher.log', 'a', encoding='utf-8') as handle:
+        with open(LOGS / 'launcher.log', 'a', encoding='utf-8', errors='backslashreplace') as handle:
             handle.write(f'{datetime.now():%Y-%m-%d %H:%M:%S} [{os.getpid()}] {text}\n')
     except OSError:
         pass
@@ -162,11 +169,13 @@ def bind_state(port, host='127.0.0.1'):
     program holds it, else the error. A connect cannot tell a reserved port from a free one: nothing answers on either."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
+        if sys.platform == 'linux':
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # match the servers on restart past TIME_WAIT
         sock.bind((host, int(port)))
         return ''
     except OSError as error:
         code = getattr(error, 'winerror', None)
-        if code == 10013 or (code is None and error.errno == errno.EACCES):
+        if code == 10013 or (os.name == 'nt' and code is None and error.errno == errno.EACCES):
             return 'reserved'
         if code == 10048 or error.errno == errno.EADDRINUSE:
             return 'in use'
@@ -330,9 +339,16 @@ def http_json(url, timeout=2):
         return {'_text': body.decode('utf-8', 'replace')}
 
 
+def is_absolute(path):
+    return Path(path).is_absolute() or bool(re.match(r'^[A-Za-z]:[\\/]', path)) or path.startswith(('\\\\', '//'))
+
+
 def resolve(path):
-    path = Path(str(path))
-    return path if path.is_absolute() else ROOT / path
+    text = os.path.expanduser(ntpath.expandvars(str(path).strip()))
+    if is_absolute(text):
+        return Path(text)
+    # A relative path copied from the shipped settings can use Windows separators.
+    return ROOT / (text.replace('\\', '/') if os.name != 'nt' else text)
 
 
 def read_env(path):
@@ -349,8 +365,52 @@ def read_env(path):
     return values
 
 
-# ── processes on this machine (Windows: one PowerShell call; elsewhere nothing to clean) ──
+# ── processes on this machine ────────────────────────────────────────────────────────────
+def proc_dirs():
+    try:
+        return [path for path in PROC.iterdir() if path.name.isdecimal()]
+    except OSError:
+        return []
+
+
+def proc_stat(path):
+    try:
+        name, _, fields = (path / 'stat').read_bytes().rpartition(b') ')
+        fields = fields.split()
+        return {'pid': int(path.name), 'name': os.fsdecode(name.split(b' (', 1)[1]),
+                'state': fields[0], 'ppid': int(fields[1]), 'group': int(fields[2]),
+                'session': int(fields[3]), 'start': int(fields[19])}
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def proc_link(path):
+    try:
+        return os.readlink(path)
+    except OSError:
+        return ''
+
+
+def linux_processes():
+    processes = []
+    for path in proc_dirs():
+        proc = proc_stat(path)
+        if proc is None or proc['state'] == b'Z':
+            continue
+        try:
+            argv = [os.fsdecode(arg) for arg in (path / 'cmdline').read_bytes().split(b'\0')[:-1]]
+        except OSError:
+            argv = []
+        proc.update(argv=argv, cmd=shlex.join(argv), cwd=proc_link(path / 'cwd'), exe=proc_link(path / 'exe'))
+        current = proc_stat(path)
+        if current and current['start'] == proc['start']:
+            processes.append(proc)
+    return processes
+
+
 def list_processes():
+    if sys.platform == 'linux':
+        return linux_processes()
     if os.name != 'nt':
         return []
     script = ('Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine '
@@ -369,8 +429,39 @@ def list_processes():
              'cmd': str(d.get('CommandLine') or '')} for d in data if isinstance(d, dict)]
 
 
+def linux_listeners():
+    # These are the IPv4 listeners that can occupy the launcher's loopback address. A socket we can't
+    # attribute (e.g. dual-stack IPv6 or an inaccessible fd) is still caught by the bind check.
+    try:
+        lines = (PROC / 'net/tcp').read_text('ascii').splitlines()[1:]
+    except OSError:
+        return {}
+    loopback = f'{int.from_bytes(socket.inet_aton("127.0.0.1"), sys.byteorder):08X}'
+    sockets = {}
+    for line in lines:
+        fields = line.split()
+        if len(fields) > 9 and fields[3] == '0A':  # TCP_LISTEN
+            address, port = fields[1].split(':')
+            if address in ('00000000', loopback):
+                sockets[f'socket:[{fields[9]}]'] = int(port, 16)
+    if not sockets:
+        return {}
+    taken = {}
+    for path in proc_dirs():
+        try:
+            for fd in (path / 'fd').iterdir():
+                port = sockets.get(proc_link(fd))
+                if port is not None:
+                    taken[port] = int(path.name)
+        except OSError:
+            continue
+    return taken
+
+
 def listeners():
-    """port -> pid for every listening TCP port (Windows), else {}."""
+    """port -> visible owning pid for listening TCP sockets."""
+    if sys.platform == 'linux':
+        return linux_listeners()
     if os.name != 'nt':
         return {}
     script = 'Get-NetTCPConnection -State Listen | Select-Object LocalPort,OwningProcess | ConvertTo-Json -Compress'
@@ -426,14 +517,61 @@ def install_close_handler():
         log(f'close handler not installed ({type(error).__name__}): closing the window leaves services running')
 
 
-def kill_tree(pid):
+def kill_tree(pid, *, group=False, start=None, proc=None, timeout=2.0):
     if os.name == 'nt':
         subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True, creationflags=NO_WINDOW)
-    else:
+        return
+    if start is not None:
+        current = proc_stat(PROC / str(pid))
+        if current and current['start'] != start:
+            return
+        if not group and (current is None or current['state'] == b'Z'):
+            return
+    send = os.killpg if group else os.kill
+
+    def exited():
+        if proc is not None and proc.poll() is None:
+            return False
         try:
-            os.kill(pid, 15)
+            send(pid, 0)
         except OSError:
-            pass
+            return True
+        if sys.platform != 'linux':
+            return not group and proc is not None and proc.returncode is not None
+        current = proc_stat(PROC / str(pid))
+        if start is not None and current and current['start'] != start:
+            return True
+        if not group:
+            return current is None or current['state'] == b'Z'
+        if current is not None and current['state'] != b'Z':
+            return False
+        return not any(p['group'] == pid and p['session'] == pid and p['state'] != b'Z'
+                       for path in proc_dirs() if (p := proc_stat(path)))
+
+    def wait(limit):
+        deadline = time.monotonic() + limit
+        while True:
+            if exited():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
+
+    try:
+        send(pid, signal.SIGTERM)
+    except OSError:
+        return
+    if wait(timeout):
+        return
+    if start is not None:
+        current = proc_stat(PROC / str(pid))
+        if current and current['start'] != start:
+            return
+    try:
+        send(pid, signal.SIGKILL)
+    except OSError:
+        return
+    wait(2.0)
 
 
 def serial_dongle():
@@ -461,7 +599,7 @@ def launcher_target(command):
     """The launch.py a command line runs, as a normalised absolute path, or '' when it is relative or
     cannot be read (then it may be this install's own launcher, started as a relative "launch.py")."""
     try:
-        tokens = shlex.split(command or '', posix=False)
+        tokens = shlex.split(command or '', posix=os.name != 'nt')
     except ValueError:
         return ''
     for token in tokens:
@@ -707,9 +845,100 @@ def messengers_port(cfg):
         return 5215
 
 
+def linux_core_script(proc):
+    """The Python script being executed, with relative argv resolved against the process's cwd. Also for the moment in
+    which her pet window's process is /bin/sh running scripts/pet_apparmor.sh, which pet.py executes with its own
+    command line on its way under her AppArmor profile (pet.py through_script): "sh <her folder>/scripts/
+    pet_apparmor.sh <python> <its options> pet.py <arguments>" is that Python's command line until sh runs it."""
+    argv, exe = list(proc.get('argv', [])), proc.get('exe', '')
+    if len(argv) > 2 and argv[1].endswith(Path(PET_APPARMOR_SCRIPT).name):
+        try:
+            passing = (Path(proc.get('cwd', '')) / argv[1]).resolve() == ROOT.resolve() / PET_APPARMOR_SCRIPT
+        except (OSError, RuntimeError):
+            passing = False
+        if passing:
+            argv, exe = argv[2:], argv[2]
+    if not Path(exe).name.startswith('python'):
+        return ''
+    args = iter(argv[1:])
+    for arg in args:
+        if arg == '--':
+            arg = next(args, '')
+        elif arg in ('-X', '-W', '--check-hash-based-pycs'):
+            next(args, None)
+            continue
+        elif arg == '-' or arg.startswith(('-c', '-m')):
+            return ''
+        elif arg.startswith('-'):
+            continue
+        path = Path(arg)
+        if not arg or (not path.is_absolute() and not proc.get('cwd')):
+            return ''
+        try:
+            target = (Path(proc.get('cwd', '')) / path).resolve()
+        except (OSError, RuntimeError):
+            return ''
+        if target == ROOT.resolve() / 'launch.py' and any(a not in ('--no-browser', '--pet') for a in args):
+            return ''  # --check, --diagnose, --stop, --is-running, --wipe-memory etc. aren't stack instances
+        return str(target)
+    return ''
+
+
+def linux_boot_id():
+    try:
+        return (PROC / 'sys/kernel/random/boot_id').read_text('ascii').strip()
+    except OSError:
+        return None
+
+
+def linux_owned(procs):
+    root = ROOT.resolve()
+    scripts = {str(root / script) for script in CORE_SCRIPTS}
+    owned = {}
+    for proc in procs:
+        script = linux_core_script(proc)
+        if script in scripts:
+            owned[proc['pid']] = 'launcher' if script == str(root / 'launch.py') else 'core'
+    try:
+        record = json.loads(INSTANCE.read_text('utf-8'))
+    except (OSError, ValueError):
+        return owned
+    boot = linux_boot_id()
+    if not isinstance(record, dict) or not isinstance(record.get('processes'), list) or not (boot and record.get('boot_id') == boot):
+        return owned
+    by_pid = {p['pid']: p for p in procs}
+    for entry in record['processes']:
+        if not isinstance(entry, dict) or type(entry.get('pid')) is not int or type(entry.get('start')) is not int:
+            continue
+        proc = by_pid.get(entry['pid'])
+        if proc and proc.get('start') == entry['start']:
+            owned.setdefault(proc['pid'], entry.get('name') or 'service')
+    return owned
+
+
+def linux_alive(pid, *, group=False, start=None):
+    current = proc_stat(PROC / str(pid))
+    if current is not None and start is not None and current['start'] != start:
+        return False
+    if current is not None and current['state'] != b'Z':
+        return True
+    if not group:
+        return False
+    try:
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        pass
+    return any(p['group'] == pid and p['session'] == pid and p['state'] != b'Z'
+               for path in proc_dirs() if (p := proc_stat(path)))
+
+
 def own_pids(procs):
     """pids of this folder's running OpenAmika: its core scripts by path on the command line (as grace_cleanup and
     Stop_OpenAmika.ps1 find them) and the services this folder's launcher recorded in logs/instance.json."""
+    if sys.platform == 'linux':
+        return set(linux_owned(procs))
     pids = {p['pid'] for p in procs if p['cmd'] and any(str(ROOT / s).lower() in p['cmd'].lower() for s in CORE_SCRIPTS)}
     recorded = []
     try:
@@ -727,6 +956,46 @@ def own_pids(procs):
 
 
 def grace_cleanup(procs):
+    if sys.platform == 'linux':
+        me, parent = os.getpid(), os.getppid()
+        owned = linux_owned(procs)
+        mine = next((p for p in procs if p['pid'] == me), None)
+        victims = {}
+        # Stop the old launcher first. Its normal shutdown stops the groups it started.
+        for proc in sorted(procs, key=lambda p: owned.get(p['pid']) != 'launcher'):
+            pid = proc['pid']
+            if pid not in owned or pid in (me, parent):
+                continue
+            if me in owned and mine and (proc['start'], pid) > (mine['start'], me) and owned[pid] == 'launcher':
+                continue
+            name = owned[pid]
+            group = name != 'launcher' and proc['group'] == proc['session'] == pid
+            if not linux_alive(pid, group=group, start=proc['start']):
+                continue
+            victims[pid] = name
+            log(f'grace: stopping previous {name} (pid {pid})')
+            kill_tree(pid, group=group, start=proc['start'], timeout=10 if name == 'launcher' else 2)
+        return victims
+    victims = windows_instance(procs)
+    for pid, name in victims.items():
+        log(f'grace: stopping previous {name} (pid {pid})')
+        kill_tree(pid)
+    if victims:
+        time.sleep(2.0)
+    try:
+        INSTANCE.unlink()
+    except OSError:
+        pass
+    return victims
+
+
+def windows_instance(procs):
+    """{pid: what it is} of this folder's OpenAmika among procs, as Windows shows it and Stop_OpenAmika.ps1 finds it:
+    the launcher and the services that logs/instance.json records (a service by pid and executable, so a reused pid is
+    never hit), her core scripts by their path on a python's command line, and a launcher that this install's own
+    python runs as a relative "launch.py". It is what a new start stops first (grace_cleanup), what --stop stops and
+    what --is-running reports. Never this process or its parent: a venv's python.exe is a launcher that runs the real
+    interpreter as its child, so the parent carries this process's own command line, launch.py's path included."""
     me, parent = os.getpid(), os.getppid()
     victims = {}
     try:
@@ -756,16 +1025,107 @@ def grace_cleanup(procs):
             # another launcher run from this install's own brain python (started with a relative "launch.py");
             # a launcher of a different checkout that happens to use the same Python is left alone
             victims.setdefault(p['pid'], 'launcher')
-    for pid, name in victims.items():
-        log(f'grace: stopping previous {name} (pid {pid})')
-        kill_tree(pid)
-    if victims:
-        time.sleep(2.0)
-    try:
-        INSTANCE.unlink()
-    except OSError:
-        pass
     return victims
+
+
+def _linux_proc_ready(err):
+    try:
+        list(PROC.iterdir())
+    except OSError as error:
+        err(f'Could not inspect Linux processes: {error}')
+        return False
+    return True
+
+
+def _windows_processes(err):
+    """The processes of this PC for --stop and --is-running on Windows, or None when PowerShell could not list them
+    (list_processes then gives an empty list, which is never the truth: this process is one of them)."""
+    procs = list_processes()
+    if not procs:
+        err(f'Could not list the processes of this PC (PowerShell gave no answer): see {LOGS / "launcher.log"}.')
+        return None
+    return procs
+
+
+def is_running(out=print, err=None):
+    """Check whether this folder's OpenAmika stack is running: 0 stopped, 1 running, 2 error."""
+    err = err or (lambda text: print(text, file=sys.stderr))
+    me = os.getpid()
+    if sys.platform == 'linux':
+        if not _linux_proc_ready(err):
+            return 2
+        owned = {pid: name for pid, name in linux_owned(linux_processes()).items() if pid != me}
+    elif os.name == 'nt':
+        procs = _windows_processes(err)
+        if procs is None:
+            return 2
+        owned = windows_instance(procs)        # what --stop would stop: not this check, nor the venv launcher above it
+    else:
+        err(f'{APP} --is-running is only supported on Linux and Windows.')
+        return 2
+    if not owned:
+        return 0
+    summary = ', '.join(f'{pid} ({owned[pid]})' for pid in sorted(owned))
+    out(f'{APP} is running from this folder (PIDs: {summary}).')
+    return 1
+
+
+def stop_stack(out=print, err=None):
+    """Stop this folder's running OpenAmika stack: 0 stopped (or nothing running), 2 on error."""
+    err = err or (lambda text: print(text, file=sys.stderr))
+    me, parent = os.getpid(), os.getppid()
+    if sys.platform == 'linux':
+        if not _linux_proc_ready(err):
+            return 2
+        procs = linux_processes()
+        owned = {pid: name for pid, name in linux_owned(procs).items() if pid not in (me, parent)}
+        initial = {p['pid']: (owned[p['pid']], p) for p in procs if p['pid'] in owned}
+        stopped = {}
+        # Stop launchers first and wait for their own shutdown before signaling surviving owned processes.
+        for pid, (name, proc) in list(initial.items()):
+            if name != 'launcher' or not linux_alive(pid, start=proc['start']):
+                continue
+            log(f'stop: stopping launcher (pid {pid})')
+            kill_tree(pid, group=False, start=proc['start'], timeout=10.0)
+            stopped[pid] = 'launcher'
+        candidates = {pid: item for pid, item in initial.items() if item[0] != 'launcher'}
+        if stopped:
+            procs = linux_processes()
+            after = linux_owned(procs)
+            for proc in procs:
+                pid = proc['pid']
+                if pid in after and pid not in (me, parent):
+                    candidates.setdefault(pid, (after[pid], proc))
+        for pid, (name, proc) in candidates.items():
+            group = name != 'launcher' and proc['group'] == proc['session'] == pid
+            if not linux_alive(pid, group=group, start=proc['start']):
+                continue
+            log(f'stop: stopping {name} (pid {pid})')
+            kill_tree(pid, group=group, start=proc['start'], timeout=10.0 if name == 'launcher' else 2.0)
+            stopped[pid] = name
+        remaining = {pid: name for pid, name in linux_owned(linux_processes()).items() if pid not in (me, parent)}
+        if remaining:
+            summary = ', '.join(f'{pid} ({remaining[pid]})' for pid in sorted(remaining))
+            err(f'Could not stop all {APP} processes (still running: {summary}).')
+            return 2
+        try:
+            INSTANCE.unlink()
+        except OSError:
+            pass
+    elif os.name == 'nt':
+        procs = _windows_processes(err)
+        if procs is None:
+            return 2
+        stopped = grace_cleanup(procs)
+    else:
+        err(f'{APP} --stop is only supported on Linux and Windows.')
+        return 2
+    if stopped:
+        summary = ', '.join(f'{name} {pid}' for pid, name in sorted(stopped.items()))
+        out(f'{APP} stopped ({summary}).')
+    else:
+        out(f'{APP} is not running.')
+    return 0
 
 
 # ── what to run ──────────────────────────────────────────────────────────────────────────
@@ -780,6 +1140,8 @@ class Service:
         self.live_light = live_light  # its health JSON carries {"light": {level, detail}}: polled while up, shown as its row
         self.live = None
         self.proc = None
+        self.process_group = None
+        self.process_start = None
         self.started_by_me = False
         self.state = 'off'          # off | starting | up | external | failed | timeout | exited
         self.detail = ''
@@ -812,15 +1174,22 @@ class Service:
             self.state, self.detail = 'external', 'running already — started elsewhere, left alone at exit'
             return
         LOGS.mkdir(exist_ok=True)
-        handle = open(self.log, 'ab')
-        handle.write(f"\n--- {datetime.now():%Y-%m-%d %H:%M:%S} {APP} starting {self.name}: {' '.join(self.cmd)}\n".encode('utf-8'))
-        handle.flush()
+        line = f"\n--- {datetime.now():%Y-%m-%d %H:%M:%S} {APP} starting {self.name}: {' '.join(self.cmd)}\n"
         env = {**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUNBUFFERED': '1', **self.env}
-        kwargs = dict(cwd=self.cwd, env=env, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT)
-        if os.name == 'nt':
-            kwargs['creationflags'] = NO_WINDOW
         try:
-            self.proc = subprocess.Popen(self.cmd, **kwargs)
+            with open(self.log, 'ab') as handle:
+                handle.write(line.encode('utf-8', 'backslashreplace'))
+                handle.flush()
+                kwargs = dict(cwd=self.cwd, env=env, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT)
+                if os.name == 'nt':
+                    kwargs['creationflags'] = NO_WINDOW
+                else:
+                    kwargs['start_new_session'] = True
+                self.proc = subprocess.Popen(self.cmd, **kwargs)
+                if os.name != 'nt':
+                    self.process_group = self.proc.pid
+                    if sys.platform == 'linux':
+                        self.process_start = (proc_stat(PROC / str(self.proc.pid)) or {}).get('start')
         except OSError as error:
             self.state, self.detail = 'failed', f'could not start: {error}'
             log(f'{self.name}: could not start: {error}')
@@ -833,6 +1202,8 @@ class Service:
     def poll(self):
         """Advance a starting/up service: exited → failed/exited; starting and answering → up; late → timeout."""
         if self.proc is not None and self.started_by_me and self.proc.poll() is not None and self.state in ('starting', 'up', 'timeout'):
+            if self.process_group is not None:
+                self.stop()
             was_up = self.state == 'up'
             self.state = 'exited' if was_up else 'failed'
             self.detail = f'exited with code {self.proc.returncode} — see logs/{self.log.name}'
@@ -856,6 +1227,17 @@ class Service:
         return self.state in ('up', 'external')
 
     def stop(self):
+        if self.process_group is not None:
+            kill_tree(self.process_group, group=True, start=self.process_start, proc=self.proc,
+                      timeout=10.0 if self.kind == 'core' else 2.0)
+            if self.proc is not None:
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    log(f'{self.name}: pid {self.proc.pid} did not exit after SIGKILL')
+            self.process_group = None
+            self.process_start = None
+            return
         if not self.started_by_me or self.proc is None or self.proc.poll() is not None:
             return
         if self.kind == 'core':
@@ -1031,7 +1413,7 @@ def configured_services(cfg):
         if not isinstance(spec, dict) or not spec.get('enabled', True) or not spec.get('command'):
             continue
         cmd = list(spec['command'])
-        cmd[0] = str(resolve(cmd[0])) if ('/' in cmd[0] or '\\' in cmd[0]) and not Path(cmd[0]).is_absolute() else cmd[0]
+        cmd[0] = launch_path(cmd[0], command=True)
         env = {k: (str(resolve(v)) if isinstance(v, str) and v.startswith(('IoT', 'Hermes', 'Nanomuse', 'vendor', 'logs', 'servers')) else str(v))
                for k, v in (spec.get('env') or {}).items()}
         out.append(Service(name, cmd, cwd=resolve(spec.get('cwd') or '.'), env=env, health=spec.get('health'),
@@ -1097,15 +1479,31 @@ def agent_bridge(name, scfg):
     return name if name in AGENT_HEALTH else None
 
 
+def shown_url(url):
+    """A helper's address as the pre-flight and the dashboard name it: scheme://host:port only. Its rows reach --check,
+    logs/preflight.json and the diagnose zip, so a user name, password, path or query written into HERMES_URL or
+    NANOMUSE_URL stays out (the agents bridge names it the same way: openamika_agents/adapters/base.py shown_url)."""
+    try:
+        parts = urlsplit(str(url))
+        host, port = parts.hostname, parts.port
+    except ValueError:                  # a malformed address, or a port that is not a number
+        return 'its configured address'
+    if not parts.scheme or not host:
+        return 'its configured address'
+    host = f'[{host}]' if ':' in host else host
+    return f'{parts.scheme}://{host}' + (f':{port}' if port is not None else '')
+
+
 def autostart_spec(raw):
     """{"command", "args", "cwd", "env"} from an entry's `autostart`: one command line (quotes keep a path with spaces
     together, as in the brain's f_tools.autostart_config) or such an object; None when unset."""
     if isinstance(raw, str):
         try:
-            parts = shlex.split(raw.strip(), posix=False)
+            parts = shlex.split(raw.strip(), posix=os.name != 'nt')
         except ValueError:
             parts = raw.strip().split()
-        parts = [p.strip('"') for p in parts]
+        if os.name == 'nt':
+            parts = [p.strip('"') for p in parts]
         raw = {'command': parts[0], 'args': parts[1:]} if parts else None
     if not isinstance(raw, dict) or not str(raw.get('command') or '').strip():
         return None
@@ -1114,18 +1512,14 @@ def autostart_spec(raw):
             'cwd': str(raw.get('cwd') or '') or None, 'env': {str(k): str(v) for k, v in env.items()}}
 
 
-def is_absolute(path):
-    return Path(path).is_absolute() or bool(re.match(r'^[A-Za-z]:[\\/]', path)) or path.startswith(('\\\\', '//'))
-
-
 def launch_path(value, command=False):
     """An autostart path as it is run: %VARIABLES% expanded (%LOCALAPPDATA%\\hermes\\bin\\hermes.exe), and a relative
     path taken from this OpenAmika folder. A bare command name (`hermes`) is left to the PATH. The brain does the same
     (f_tools.launch_path), so the launcher and the brain start the same program."""
-    text = os.path.expandvars(str(value).strip())
+    text = os.path.expanduser(ntpath.expandvars(str(value).strip()))
     if command and not ('/' in text or '\\' in text):
         return text
-    return text if is_absolute(text) else str(ROOT / text)
+    return text if is_absolute(text) else str(resolve(text))
 
 
 def agent_services(tools):
@@ -1144,15 +1538,25 @@ def agent_services(tools):
         env_key, path = AGENT_HEALTH.get(agent_bridge(name, scfg), (None, None))
         base = ((scfg.get('env') or {}).get(env_key) or '').rstrip('/') if env_key else ''
         health = base + path if base and path else None
-        cmd = [launch_path(auto['command'], command=True), *(os.path.expandvars(a) for a in auto['args'])]
+        cmd = [launch_path(auto['command'], command=True), *(ntpath.expandvars(a) for a in auto['args'])]
         out.append(Service(name, cmd, cwd=launch_path(auto['cwd']) if auto['cwd'] else ROOT,
                            env=auto['env'], health=health, timeout=90, kind='agent',
-                           log=LOGS / f'agent-{name}.log', url=base or None))
+                           log=LOGS / f'agent-{name}.log', url=shown_url(base) if base else None))
     return out
 
 
 # ── her voice server, her voice and her Live2D model: file checks only (nothing heavy is imported) ───────────
-SETUP_CORE = r'powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1'
+def setup_core_command(system=os.name, platform=sys.platform):
+    """The core setup as the person runs it on this system, for the messages that send them to it. On Linux the
+    wrapper, not `python3 scripts/setup_core.py`: Arch's python3 is 3.13 or newer, which the setup refuses, and the
+    wrapper finds a Python 3.11 that uv, pyenv or mise installed."""
+    if system == 'nt':
+        return r'powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1'
+    return './scripts/setup_linux.sh' if platform == 'linux' else 'python3 scripts/setup_core.py'
+
+
+SETUP_CORE = setup_core_command()
+STOP_STACK = 'run Stop_OpenAmika.bat' if os.name == 'nt' else 'run ./stop_openamika.sh (or press Ctrl+C)'
 # Windows' "The filename or extension is too long" (error 206; localized, also inside a DLL load failure): a folder path
 # too long for what lies deep in the environments. Only a shorter folder fixes it (scripts/setup_tts.py too_long_hint).
 TOO_LONG = re.compile(r'(?i)filename or extension is too long|winerror 206|ファイル名または拡張子が長すぎます|文件名或扩展名太长')
@@ -1162,18 +1566,86 @@ TTS_PRETRAINED = ('chinese-hubert-base/pytorch_model.bin', 'chinese-roberta-wwm-
 AVATAR_MODELS = ROOT / 'avatar' / 'models'
 
 
+# The modules the deep pre-flight checks in each environment named in settings.json (its `<key> imports` row): what
+# her programs there import (tzdata: the data zoneinfo reads). scripts/setup_core.py ENV_SPECS checks the same.
+ENV_IMPORTS = (
+    ('brain_python', ['flask', 'flask_socketio', 'requests', 'dotenv', 'google.genai', 'tzdata']),
+    ('speech_python', ['torch', 'torchaudio', 'soundfile', 'numpy', 'fastapi', 'uvicorn', 'funasr', 'modelscope',
+                       'silero_vad', 'socketio', 'aiohttp', 'multipart']),
+)
+
+
+def vision_snapshot(vis):
+    """(problem, words) about the pinned snapshot of her eyes' model in the Hugging Face cache, in the words
+    brain/embed_server.py --check has for the embedder's: 'not cached yet' when its snapshot folder is not there at
+    all (or a model without a pin, chosen in settings.json, is not in the cache), 'not as pinned' and what is amiss
+    when it is there but not as its commit has it; '' when it is as pinned, or has no pin and is in the cache.
+    vision/vlm_service.py --check looks at its imports only. Read only, through
+    scripts/setup_core.py (standard library only), with the hashes the setup and her online starts keep in
+    envs/vision: nothing is written. problem: a model the service does not know, or a pin list that cannot be read,
+    which stop her start too."""
+    scripts = str(Path(__file__).resolve().parent / 'scripts')
+    if scripts not in sys.path:
+        sys.path.append(scripts)
+    import setup_core
+    try:
+        repo = setup_core.vision_repo(str(vis.get('model') or setup_core.VISION_MODEL_DEFAULT))
+        if setup_core.pinned_snapshot(repo, ROOT / 'envs' / 'vision' / 'openamika-verified.json') is None \
+                and setup_core.hf_cached(repo) is None:      # a model without a pin, chosen in settings.json
+            offline = hub_offline()
+            return False, f'{repo} not cached yet: ' + (f'{is_set(offline)}, so the start cannot download it'
+                                                        if offline else 'the first start downloads it')
+    except setup_core.NotAsPinned as error:
+        offline = hub_offline()
+        if error.missing_folder:
+            size = sum(size for size, _ in setup_core.model_pins()[repo][1].values())
+            return False, (f'{repo} not cached yet: ' + (f'{is_set(offline)}, so the start cannot download it'
+                                                         if offline else 'the first start downloads it')
+                           + f' ({setup_core.amount(size)})')
+        return False, (f'{repo} is not as pinned in the Hugging Face cache, '
+                       + (f'and with {offline} set the start cannot put that right' if offline else
+                          'which the first start puts right') + f': {error.brief}')
+    except (setup_core.SetupError, OSError) as error:
+        return True, str(error)
+    return False, ''
+
+
+def hub_offline():
+    """Which of HF_HUB_OFFLINE and TRANSFORMERS_OFFLINE tell the Hugging Face libraries to stay offline, read as they
+    and the embedder read them: 'HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE', 'HF_HUB_OFFLINE and TRANSFORMERS_OFFLINE',
+    or '' for neither, so a row names the variable that is set. The services inherit the launcher's environment: then
+    a start downloads and moves nothing, and a model that is not as pinned stops it."""
+    return ' and '.join(key for key in ('HF_HUB_OFFLINE', 'TRANSFORMERS_OFFLINE')
+                        if os.environ.get(key, '').strip().upper() in ('1', 'ON', 'YES', 'TRUE'))
+
+
+def is_set(names):
+    """'HF_HUB_OFFLINE is set', 'HF_HUB_OFFLINE and TRANSFORMERS_OFFLINE are set' (names as hub_offline gives them)."""
+    return f"{names} {'are' if ' and ' in names else 'is'} set"
+
+
 def shown(path):
-    """A path as the person types it: relative to this folder when it is inside it."""
+    """A path as the person types it: relative to this folder when it is inside it. A venv's python on Linux is a link
+    to an interpreter outside this folder: there the path counts as it is written (envs/brain/bin/python, as the
+    README writes it), not where the link leads."""
     try:
         return str(Path(path).resolve().relative_to(ROOT))
     except (ValueError, OSError):
-        return str(path)
+        pass
+    if os.name != 'nt':
+        try:
+            return str(Path(os.path.abspath(path)).relative_to(ROOT))
+        except ValueError:
+            pass
+    return str(path)
 
 
 def setup_tts_command(cfg):
     """The command that installs her voice and her Live2D model (scripts/setup_tts.py), as the person types it."""
     brain = cfg.get('brain_python')
-    return f"{shown(brain) if brain and Path(brain).is_file() else 'python'} {os.path.join('scripts', 'setup_tts.py')}"
+    fallback = 'python' if os.name == 'nt' else 'python3'
+    cmd = [shown(brain) if brain and Path(brain).is_file() else fallback, os.path.join('scripts', 'setup_tts.py')]
+    return subprocess.list2cmdline(cmd) if os.name == 'nt' else shlex.join(cmd)
 
 
 def voice_folder(folder):
@@ -1281,6 +1753,8 @@ def hermes_home(scfg, agent):
         candidates.append(os.environ['HERMES_HOME'])
     if os.environ.get('LOCALAPPDATA'):
         candidates.append(str(Path(os.environ['LOCALAPPDATA']) / 'hermes'))
+    if sys.platform == 'linux':
+        candidates.append(str(Path.home() / '.hermes'))
     return next((Path(c) for c in candidates if (Path(c) / '.env').is_file()), None)
 
 
@@ -1494,7 +1968,7 @@ def preflight(cfg, emb, vis, tools, tools_error, services, agents, procs, deep=F
         pid = taken.get(int(port))
         if pid and pid in ours:
             report.add('ok', label, f'{port} held by this OpenAmika (running)')
-        elif pid and names.get(pid, '').lower().startswith('python') and pid in unreadable:
+        elif os.name == 'nt' and pid and names.get(pid, '').lower().startswith('python') and pid in unreadable:
             report.add('err', label, f'{port} is held by pid {pid} (python.exe) started from an administrator window, which this '
                                      f'launcher cannot see into or stop — close that window, or run Stop_OpenAmika.bat as administrator, then start again')
         elif pid:
@@ -1549,14 +2023,15 @@ def preflight(cfg, emb, vis, tools, tools_error, services, agents, procs, deep=F
                 env_key, path = AGENT_HEALTH[bridge]
                 base = ((scfg.get('env') or {}).get(env_key) or '').rstrip('/')
                 if base and http_json(base + path) is not None:
-                    report.add('ok', f'agent {name}', f'online at {base}')
+                    report.add('ok', f'agent {name}', f'online at {shown_url(base)}')
                 elif agent and not (Path(agent.exe).is_file() or shutil.which(agent.cmd[0])):
                     report.add('err', f'agent {name}', f'not running, and its start command does not exist: '
                                                        f'{agent.cmd[0]} — install it, or fix "autostart" in config/tools.json')
                 elif agent:
                     report.add('warn', f'agent {name}', f'not running — will be started ({agent.cmd[0]})')
                 else:
-                    report.add('err', f'agent {name}', f'not running at {base or "?"} and no autostart configured (Tools page)')
+                    report.add('err', f'agent {name}', f'not running at {shown_url(base) if base else "?"} and no autostart '
+                                                       f'configured (Tools page)')
                 if bridge == 'hermes':
                     for level, check, detail in hermes_checks(scfg, agent):
                         report.add(level, check, detail)
@@ -1583,10 +2058,7 @@ def preflight(cfg, emb, vis, tools, tools_error, services, agents, procs, deep=F
                    f'not accepted (version {rules.IOT_DISCLAIMER_VERSION if rules else "?"}): {what} held off — turn '
                    f'IoT on from the Tools page to read and accept docs/IOT_DISCLAIMER.md')
     if deep:
-        for key, packages in (
-            ('brain_python', ['flask', 'flask_cors', 'flask_socketio', 'requests', 'dotenv', 'google.genai', 'tzdata']),
-            ('speech_python', ['torch', 'torchaudio', 'soundfile', 'numpy', 'fastapi', 'uvicorn', 'funasr', 'modelscope', 'silero_vad', 'socketio', 'aiohttp', 'multipart']),
-        ):
+        for key, packages in ENV_IMPORTS:
             code = ('import importlib.util; names=' + repr(packages) +
                     '; missing=[n for n in names if importlib.util.find_spec(n) is None]; print(",".join(missing))')
             if not cfg.get(key) or not Path(cfg[key]).is_file():
@@ -1606,17 +2078,32 @@ def preflight(cfg, emb, vis, tools, tools_error, services, agents, procs, deep=F
             except (OSError, subprocess.SubprocessError) as error:
                 report.add('err', label, f'could not run {block["python"]}: {error} — run {SETUP_CORE}')
                 continue
-            # its last line says it all (a traceback ends with the error); long paths are cut at the end, not the start
+            # its last line says it all (a traceback ends with the error); long paths are cut at the end, not the start.
+            # 320 columns: a line about a snapshot not as pinned names the files after what to expect
             lines = [ln.strip() for ln in (result.stdout or result.stderr or '').splitlines() if ln.strip()]
-            text = fit(lines[-1], 240) if lines else 'ok'
+            text = fit(lines[-1], 320) if lines else 'ok'
+            if result.returncode == 0 and label == 'vision check':      # its own check looks at the imports only
+                problem, words = vision_snapshot(block)          # first: the row is cut at its end
+                if problem:
+                    report.add('err', label, f'{words}; {text}')
+                    continue
+                text = fit(f'{words}; {text}', 320) if words else text
             if result.returncode != 0:
                 if TOO_LONG.search(result.stdout + result.stderr):
                     report.add('err', label, f'{text} — the folder path is too long for Windows: move OpenAmika to a '
                                              'short folder such as C:\\OpenAmika and run the setup there')
                 else:
                     report.add('err', label, f'{text} — run {SETUP_CORE}')
-            elif 'not cached yet' in text:
-                report.add('warn', label, f'{text} (or run {SETUP_CORE} to download it now)')
+            elif 'not cached yet' in text or 'not as pinned' in text:
+                # the model is not downloaded yet, or its snapshot folder is not as pinned (embed_server.check,
+                # vision_snapshot): a start puts that right online; one with HF_HUB_OFFLINE or TRANSFORMERS_OFFLINE
+                # set (which the services inherit) cannot
+                if hub_offline():
+                    report.add('err', label, f'{text} — run {SETUP_CORE}, which puts that right, or start her once '
+                                             f'without {hub_offline()}')
+                else:
+                    report.add('warn', label, f'{text} (or run {SETUP_CORE} to ' + (
+                        'download it now)' if 'not cached yet' in text else 'put that right now)'))
             else:
                 report.add('ok', label, text)
     report.fold_iot()
@@ -1689,7 +2176,7 @@ class Dashboard(threading.Thread):
                 marker, _level, desc = iot_light(iot, self.frame)
                 rows.append((f"  {marker} {pad('smart home', 16)} {fit(desc, width - 23)}", f'  * smart home {desc}'))
         rows.append(('', ''))
-        rows.append((f" {DIM}Ctrl+C stops everything started here · full output: logs\\<name>.log · spinning = launching or working{RESET}", ''))
+        rows.append((f" {DIM}Ctrl+C stops everything started here · full output: {os.path.join('logs', '<name>.log')} · spinning = launching or working{RESET}", ''))
         return rows
 
     def draw(self):
@@ -1728,23 +2215,53 @@ class PageOpener:
         if self.done or self.speech.state != 'up':
             return False
         self.done = True
-        self.opener(self.url)
-        return True
+        if sys.platform == 'linux' and self.opener is webbrowser.open and not any(
+                os.environ.get(key) for key in ('DISPLAY', 'WAYLAND_DISPLAY', 'BROWSER')):
+            log(f'no graphical session: open {self.url} in your browser')
+            return False
+        try:
+            if self.opener(self.url) is not False:
+                return True
+        except (OSError, webbrowser.Error):
+            pass
+        log(f'could not open {self.url} — open it in your browser')
+        return False
 
 
 # ── her desktop pet (launch.py --pet) ────────────────────────────────────────────────────
 PET_REQUIREMENTS = os.path.join('brain', 'requirements-pet.txt')
+# Linux: what Chromium prints when it stops her window at its start for want of a sandbox it can use, and pet.log's
+# line before the row starts her once more without that sandbox (speech/pet_window.py SANDBOX_FAILED and
+# SANDBOX_RETRY: keep the two the same)
+PET_SANDBOX_FAILED = re.compile(r'No usable sandbox|FATAL:[^\]\n]*(?:zygote|sandbox|credentials)[^\]\n]*\]'
+                                r'|Check failed:[^\n]*(?:Credentials|NamespaceSandbox|MoveToNewUserNS)', re.I)
+PET_SANDBOX_RETRY = ('pet: Chromium stopped her window at its start: it found no sandbox it could use (its line '
+                     'above). So her window runs without that sandbox this time (QTWEBENGINE_DISABLE_SANDBOX=1, for '
+                     'this window only); README "On Linux" says what Chromium needs for it.')
+PET_SANDBOX_RETRY_HERE = sys.platform == 'linux'  # Qt WebEngine's Chromium; WebView2 on Windows is started once
 
 
 def pet_check():
     """(level, detail) of the 'pet window' pre-flight line: pet.py runs in this Python (the brain's) and needs pywebview
-    in it, on Windows. Without it the page opens in the browser as usual."""
-    if os.name != 'nt':
-        return 'err', 'her desktop pet window is Windows-only; the page opens in your browser instead'
-    if importlib.util.find_spec('webview') is None:
-        return 'err', (f'pywebview is not installed: {shown(sys.executable)} -m pip install -r {PET_REQUIREMENTS} '
-                       '(the page opens in your browser until then)')
-    return 'ok', 'pywebview found: her window opens when speech is up (pet.py)'
+    in it (plus Qt6 WebEngine on Linux). Without it the page opens in the browser as usual."""
+    if os.name == 'nt':
+        if importlib.util.find_spec('webview') is None:
+            return 'err', (f'pywebview is not installed: {shown(sys.executable)} -m pip install -r {PET_REQUIREMENTS} '
+                           '(the page opens in your browser until then)')
+        return 'ok', 'pywebview found: her window opens when speech is up (pet.py)'
+    if sys.platform == 'linux':
+        if not (os.environ.get('DISPLAY') or os.environ.get('WAYLAND_DISPLAY')):
+            return 'err', 'no graphical session (DISPLAY or WAYLAND_DISPLAY); the page opens in your browser instead'
+        has_qt = (importlib.util.find_spec('qtpy') is not None
+                  and ((importlib.util.find_spec('PyQt6') is not None
+                        and importlib.util.find_spec('PyQt6.QtWebEngineWidgets') is not None)
+                       or (importlib.util.find_spec('PySide6') is not None
+                           and importlib.util.find_spec('PySide6.QtWebEngineWidgets') is not None)))
+        if importlib.util.find_spec('webview') is None or not has_qt:
+            return 'err', (f'pywebview / Qt6 WebEngine not installed: {shown(sys.executable)} -m pip install -r '
+                           f'{PET_REQUIREMENTS} (the page opens in your browser until then)')
+        return 'ok', 'pywebview + Qt6 WebEngine found: her window opens when speech is up (pet.py)'
+    return 'err', 'her desktop pet window is supported on Windows and Linux only; the page opens in your browser instead'
 
 
 class PetWindow(Service):
@@ -1755,6 +2272,8 @@ class PetWindow(Service):
         super().__init__('pet window', [sys.executable, '-X', 'utf8', ROOT / 'pet.py', '--url', url], kind='core',
                          log=LOGS / 'pet.log', url=url)
         self.detail = 'opens when speech is up'
+        self.log_from = 0                    # where this start's lines in pet.log begin
+        self.sandbox_retried = False
 
     def is_up(self):
         return self.proc is not None and self.proc.poll() is None
@@ -1762,9 +2281,50 @@ class PetWindow(Service):
     def open(self, _url=None):
         self.start()
 
+    def start(self):
+        if PET_SANDBOX_RETRY_HERE:
+            try:
+                self.log_from = self.log.stat().st_size
+            except OSError:
+                self.log_from = 0
+        super().start()
+
+    def start_without_sandbox(self, code):
+        """Linux: her window ended (exit code `code`) and its lines in pet.log since this start say that Chromium
+        stopped it for want of a sandbox it could use (PET_SANDBOX_FAILED), while that sandbox was on: start it once
+        more with QTWEBENGINE_DISABLE_SANDBOX=1, after PET_SANDBOX_RETRY in pet.log. True when it started again."""
+        if not PET_SANDBOX_RETRY_HERE or code == 0 or self.sandbox_retried:
+            return False
+        env = {**os.environ, **self.env}
+        if env.get('QTWEBENGINE_DISABLE_SANDBOX') or \
+                '--no-sandbox' in str(env.get('QTWEBENGINE_CHROMIUM_FLAGS') or '').split():
+            return False
+        try:
+            with open(self.log, 'rb') as handle:
+                handle.seek(self.log_from)
+                said = handle.read().decode('utf-8', 'replace')
+        except OSError:
+            return False
+        if not PET_SANDBOX_FAILED.search(said):
+            return False
+        self.sandbox_retried = True
+        self.env['QTWEBENGINE_DISABLE_SANDBOX'] = '1'
+        try:
+            with open(self.log, 'ab') as handle:
+                handle.write(f'{PET_SANDBOX_RETRY}\n'.encode('utf-8'))
+        except OSError:
+            pass
+        log(f"{self.name}: Chromium found no sandbox it could use; starting her window once more without it")
+        self.start()
+        return self.state == 'starting'
+
     def poll(self):
         if self.proc is not None and self.proc.poll() is not None and self.state in ('starting', 'up'):
             code = self.proc.returncode
+            if self.process_group is not None:
+                self.stop()
+            if self.start_without_sandbox(code):
+                return
             if code == 0:
                 self.state, self.detail = 'off', f'closed; she keeps running. Open it again: {shown(sys.executable)} pet.py'
             else:
@@ -1775,6 +2335,16 @@ class PetWindow(Service):
             log(f'{self.name}: up')
 
     def stop(self):
+        if self.process_group is not None:
+            kill_tree(self.process_group, group=True, start=self.process_start, proc=self.proc, timeout=5.0)
+            if self.proc is not None:
+                try:
+                    self.proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    log(f'{self.name}: pid {self.proc.pid} did not exit after SIGKILL')
+            self.process_group = None
+            self.process_start = None
+            return
         if self.started_by_me and self.proc is not None and self.proc.poll() is None:
             kill_tree(self.proc.pid)         # with its WebView2 processes; its position is saved as it moves
 
@@ -1796,7 +2366,7 @@ START_FAILURES = (
      'the environment is broken: no time-zone database (tzdata) — run the setup again ({setup})'),
     (re.compile(r'Errno 10048|Errno 10013|Errno 98\b|address already in use|only one usage of each socket address'
                 r'|error while attempting to bind', re.I),
-     'the port is taken: another program (or an earlier OpenAmika) holds it — run Stop_OpenAmika.bat, or change '
+     f'the port is taken: another program (or an earlier OpenAmika) holds it — {STOP_STACK}, or change '
      'the port in settings.json'),
     (re.compile(r'requires more system memory|CUDA out of memory|OutOfMemoryError|out of memory|cudaMalloc'
                 r'|not enough memory', re.I),
@@ -1807,19 +2377,36 @@ START_FAILURES = (
 )
 
 
+def log_end(path, size):
+    """The lines in the last size bytes of a log, each as its service wrote it: only a newline ends one.
+    str.splitlines() also breaks at U+2028, U+0085, a form feed and the like, which a sender's name can hold, and the
+    patterns that find the words in a line (words_left_out) need the whole line. A log longer than size is read from
+    inside a line: what was read of that line is left out, since its words cannot be found without its beginning.
+    When that is all that was read (one line longer than size: a progress bar that redraws itself after a carriage
+    return, say), what comes after its last carriage return is kept: a redraw, whole from its own beginning."""
+    with open(path, 'rb') as handle:
+        handle.seek(0, 2)
+        start = max(0, handle.tell() - size)
+        handle.seek(start)
+        lines = [line.rstrip('\r') for line in handle.read().decode('utf-8', 'replace').split('\n')]
+    if lines and not lines[-1]:
+        lines.pop()                       # after the newline that ends the last line
+    if start and len(lines) == 1:
+        return [lines[0].rpartition('\r')[2]] if '\r' in lines[0] else []
+    return lines[1:] if start else lines
+
+
 def log_since_start(name):
-    """logs/<name>.log since the launcher's last '--- … starting <name>:' line (its newest start), as lines."""
+    """logs/<name>.log since the launcher's last '--- … starting <name>:' line (its newest start), as lines (log_end;
+    what she heard, said or was sent is still in them)."""
     try:
-        with open(LOGS / f'{name}.log', 'rb') as handle:
-            handle.seek(0, 2)
-            handle.seek(max(0, handle.tell() - 262144))
-            text = handle.read().decode('utf-8', 'replace')
+        lines = log_end(LOGS / f'{name}.log', 262144)
     except OSError:
         return []
-    cut = text.rfind(f' starting {name}: ')
-    if cut >= 0:
-        text = text[text.rfind('\n', 0, cut) + 1:]
-    return text.splitlines()
+    for index in reversed(range(len(lines))):
+        if f' starting {name}: ' in lines[index]:
+            return lines[index:]
+    return lines
 
 
 def start_failure(svc, report=None):
@@ -1830,8 +2417,13 @@ def start_failure(svc, report=None):
         if check and check['level'] == 'err':
             what = 'the port is taken' if name.endswith('port') else 'the environment is broken'
             return f"{what}: {check['detail']}"
-    lines = log_since_start(svc.name)
-    text = '\n'.join(lines)
+    # Its log without what she heard, said or was sent (log_for_zip): the reason shows on the dashboard and, through
+    # logs/preflight.json, on her pages (a phone over Tailscale opens them too) and in the diagnose zip. The words go
+    # before a line is cut to fit, and before the patterns below look at it (a sentence that says "out of memory" is
+    # no reason). Nor is a line that names a chat (SENDER_START): a sender's name is left out of it, but a Discord
+    # channel's name stays, and whoever named the channel chose the words.
+    lines = log_for_zip(log_since_start(svc.name))
+    text = '\n'.join(line for line in lines if not first_found(SENDER_START, line))
     for pattern, words in START_FAILURES:
         match = pattern.search(text)
         if match:
@@ -1908,8 +2500,9 @@ def wipe_memory(cfg, force=False, out=print):
         out(f'The wipe failed (HTTP {status or "no answer"}): {message or "see logs/brain.log"}')
         return 1
     if port_open(brain_port):
-        out(f'Something holds the brain port {brain_port} but does not answer like her brain: stop OpenAmika '
-            '(Stop_OpenAmika.bat), then run this again.')
+        stop = 'stop OpenAmika (Stop_OpenAmika.bat)' if os.name == 'nt' else STOP_STACK   # Windows: its words as before
+        out(f'Something holds the brain port {brain_port} but does not answer like her brain: {stop}, '
+            'then run this again.')
         return 1
     if str(ROOT / 'brain') not in sys.path:
         sys.path.insert(0, str(ROOT / 'brain'))
@@ -1930,6 +2523,7 @@ SECRET_NAME = re.compile(r'key|token|secret|passw|auth|cookie', re.I)
 SECRET_TEXT = re.compile(r'sk-or-v1-[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{20,}|hf_[A-Za-z0-9]{16,}|AIza[0-9A-Za-z_-]{20,}'
                          r'|Bearer\s+[A-Za-z0-9._~+/=-]{8,}|[MN][A-Za-z\d_-]{23,25}\.[\w-]{6}\.[\w-]{27,}'
                          r'|\b\d{8,10}:[A-Za-z0-9_-]{35}\b')
+AUTH_SCHEME = re.compile(r'(?i)^\s*(?:bearer|basic)\s+')    # the scheme an Authorization header's value begins with
 
 
 def known_secrets():
@@ -1953,6 +2547,17 @@ def known_secrets():
     for name in ('HF_TOKEN', 'OPENROUTER_API_KEY', 'API_SERVER_KEY'):
         if len(os.environ.get(name, '')) >= 8:
             values.add(os.environ[name])
+    # A header is saved with its scheme ("Bearer <token>", "Basic <credentials>"), and spaces may be saved around it;
+    # a log may write the token alone. A value written into a URL is percent-encoded (a Telegram token's ":" as %3A,
+    # in upper or lower case).
+    for value in list(values):
+        for bare in (value.strip(), AUTH_SCHEME.sub('', value, count=1).strip()):
+            if bare != value and len(bare) >= 8:
+                values.add(bare)
+    for value in list(values):
+        for encoded in (quote(value, safe=''), quote(value)):
+            if encoded != value:
+                values.update((encoded, re.sub(r'%[0-9A-F]{2}', lambda hexes: hexes.group().lower(), encoded)))
     return sorted(values, key=len, reverse=True)
 
 
@@ -1974,12 +2579,151 @@ def scrub(node):
 
 def tail_lines(path, count=200):
     try:
-        with open(path, 'rb') as handle:
-            handle.seek(0, 2)
-            handle.seek(max(0, handle.tell() - 1048576))
-            return handle.read().decode('utf-8', 'replace').splitlines()[-count:]
+        return log_end(path, 1048576)[-count:]
     except OSError:
         return []
+
+
+# What she heard, what she said and what people wrote her, where the services log it: speech/api.py (what the
+# microphone heard, her reply on its way to her voice), messengers/service.py (a Discord or Telegram message and who
+# sent it) and the voice server (a sentence it could not speak). The diagnose zip keeps these lines, with their time,
+# service and event, but not the words or the sender, and so does what the launcher says of a component that stopped
+# (start_failure: its last log line). A log line changed there needs its pattern changed here:
+# tests/test_launch_diagnose_words.py writes one line of each kind with the services' own format strings.
+# _WORDS: the words as repr() wrote them, or as words_left_out() left them (a line can go through it twice: the
+# launcher's report of a component that stopped does, when it is saved and again for the zip).
+_WORDS = r"""(?P<words>'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|<\d+ characters left out>)"""
+_ESCAPE = re.compile(r'\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)')   # one character in repr()
+# Every stretch of a line that a pattern below skips, or takes up to a mark that may not come, has a bound far above
+# what the services write there: a peer address; the language fields; the voice server's numbers; the place of a chat
+# (at most a Discord channel name, 100 characters); a sender's name (at most 64 characters on Telegram, 32 on
+# Discord). So a pattern looks at most a few hundred characters past each place where its beginning stands, and a
+# line made of nothing but such beginnings (the words in a line can be anything) is read in a fraction of a second,
+# not in minutes. A longer name is taken for a line cut short in the name (SENDER_START: everything after "with @"
+# goes), and a [lang] line without " text=" in reach loses everything after its beginning.
+_DIALOG = r'\[dlg [^\]]{0,100}\] '
+_CHAT = r'(?:Discord|Telegram) .{0,120}? with @'                      # the chat label up to the sender's name
+NAME_BOUND = 200
+_NAME = f'.{{1,{NAME_BOUND}}}'
+WORDS_IN_LOGS = [re.compile(pattern) for pattern in (
+    _DIALOG + r'interrupt AI(?: \(gate passed\))?, my_partial=' + _WORDS + '$',
+    _DIALOG + r'partial #\d+ \([\d.]+s\)(?: trivial, skip AI)?: ' + _WORDS + '$',
+    _DIALOG + r'partial #\d+ \([\d.]+s\) trivial UNDER INTERRUPT: ' + _WORDS + ' -> noise placeholder$',
+    _DIALOG + r'commit dropped: the same text was committed [\d.]+s ago: ' + _WORDS + '$',
+    _DIALOG + r'commit \(reuse partial id=[^)]*\): ' + _WORDS + r'; buffered chunks=\d+$',
+    _DIALOG + r'commit \(fresh ASR [\d.]+s\): ' + _WORDS + '$',
+    _DIALOG + r'commit fresh trivial, skip AI: ' + _WORDS + '$',
+    _DIALOG + r'think-mode filler spoken=\w+: ' + _WORDS + '$',
+    _DIALOG + r'skip empty/punct-only fragment: ' + _WORDS + '$',
+    _DIALOG + r'tts request #\d+ turn=\S* emotion=\S* lang=\S*: ' + _WORDS + '$',
+    r'\[lang\] (?:expected=|MISMATCH |short-ja-interjection )(?:.{0,200}? text=)?(?P<plain>.*)$',
+    r' → her: ' + _WORDS + '$',
+    r' voice: GPT-SoVITS found nothing to speak in ' + _WORDS + '$',
+    r' voice: GPT-SoVITS returned \d+ Hz audio for ' + _WORDS + r'; resampled to \d+ Hz$',
+    r' voice: sentence \d+/\d+: .{0,300}?, kept a take with [\d.]+ s(?:, still short)?: ' + _WORDS + '$',
+)]
+# The lines that name the chat (its label: "Telegram chat with @name", ...), each with the mark that follows the name.
+# The name runs to the last such mark within its bound: the last " → her: " that the words follow (their opening
+# quote, or what was put in their place), the last ": " before the error, the last ") is not reachable: ". A sender
+# picks their own name, and it can hold that mark too; what the service wrote after the name then loses its beginning
+# instead (an error that holds ": " keeps what follows its last one).
+_SENDER_LINES = (
+    (r'\[messengers\] ' + _CHAT, r""" → her: (?=['"<])"""),
+    (r'\[messengers\] turn \S+: \w+ · \d+ message\(s\) to ' + _CHAT, '$'),
+    (r'\[messengers\] turn \S+: could not send to ' + _CHAT, ': '),
+    (r'\[messengers\] last chat \(' + _CHAT, r'\) is not reachable: '),
+)
+SENDER_IN_LOGS = [re.compile(f'{before}(?P<name>{_NAME}){mark}') for before, mark in _SENDER_LINES]
+# The same mark further on in the line, which a name taken once may still reach (words_left_out)
+SENDER_MARK = {pattern: re.compile(mark) for pattern, (_, mark) in zip(SENDER_IN_LOGS, _SENDER_LINES) if mark != '$'}
+NAME_LEFT_OUT = '<name left out>'
+# What comes before the words (up to their opening quote) or before the sender in each of those lines. A line that
+# begins like one of them but does not end like it was cut short: launchers before 2026-12 kept a stopped component's
+# last log line in logs/preflight.json as it was, cut to 160 columns (the closing quote gone), and a log can be read
+# while its service is in the middle of a line. Such a line loses everything after that beginning.
+WORDS_START = [re.compile(p.pattern[:p.pattern.index('(?P<words>')] + """(?=['"])""")
+               for p in WORDS_IN_LOGS if 'words' in p.groupindex]
+SENDER_START = [re.compile(p.pattern[:p.pattern.index('(?P<name>')]) for p in SENDER_IN_LOGS]
+LEFT_OUT = re.compile(r'<\d+ characters left out>')         # what words_left_out() put in place of the words
+# The voice server copies the voice model's own output under "synthesis failed", and that output repeats the sentence.
+VOICE_FAILED = re.compile(r' voice: synthesis failed \(')
+LOG_LINE_START = re.compile(r'\d\d:\d\d:\d\d |\d{4}-\d\d-\d\d \d\d:\d\d:\d\d|--- ')
+
+
+def first_found(patterns, line):
+    """The match of the pattern that is found first (leftmost) in line, None when none of them is found."""
+    found = [match for match in (pattern.search(line) for pattern in patterns) if match]
+    return min(found, key=lambda match: match.start()) if found else None
+
+
+def words_left_out(line):
+    """line with the words WORDS_IN_LOGS finds replaced by how many characters they had, and the sender SENDER_IN_LOGS
+    finds left out; a line that only begins like one of those (it was cut short: WORDS_START, SENDER_START) loses
+    what comes after that beginning. The pattern found first in the line counts: the words can themselves read
+    like a log line (someone texts her one), and they come after the line's own beginning. Every other line, and
+    everything else in the line, stays as it is, and so does a line that went through here before."""
+    whole, begun = first_found(WORDS_IN_LOGS, line), first_found(WORDS_START, line)
+    if begun and (whole is None or begun.start() < whole.start()):
+        line = f'{line[:begun.end()]}<the rest left out>'
+    elif whole:
+        key = 'words' if 'words' in whole.re.groupindex else 'plain'
+        words = whole.group(key)
+        count = len(_ESCAPE.sub('_', words[1:-1])) if key == 'words' else len(words)
+        if count and not LEFT_OUT.fullmatch(words):
+            line = f'{line[:whole.start(key)]}<{count} characters left out>{line[whole.end(key):]}'
+    whole, begun = first_found(SENDER_IN_LOGS, line), first_found(SENDER_START, line)
+    if whole:
+        line = f"{line[:whole.start('name')]}{NAME_LEFT_OUT}{line[name_end(whole, line):]}"
+    elif begun:
+        line = f'{line[:begun.end()]}{NAME_LEFT_OUT}'       # cut short inside the name: the rest is the name
+    return line
+
+
+def name_end(found, line):
+    """Where the sender's name that found (a match of SENDER_IN_LOGS in line) ends: at the last mark within the name's
+    bound, and on over each further mark that a name in its place could still reach. NAME_LEFT_OUT is shorter than
+    the name it stands for, so the same line read again (the start report is, when it goes into the zip) would reach
+    further and take more; carried on here, such a line keeps what it kept the first time. Each step looks at a few
+    hundred characters, so a line of any length is read at once."""
+    end, mark = found.end('name'), SENDER_MARK.get(found.re)
+    reach = NAME_BOUND - len(NAME_LEFT_OUT)
+    while mark:
+        further = [m.start() for m in mark.finditer(line, end + 1, min(len(line), end + reach + 40))
+                   if m.start() <= end + reach]
+        if not further:
+            break
+        end = further[-1]
+    return end
+
+
+def log_for_zip(lines):
+    """A log's lines (log_end) for the diagnose zip and for start_failure: each through words_left_out(), and the
+    voice model's output under a "synthesis failed" line (every line up to the next one that starts like a log line)
+    as one line saying so. A line that holds other line breaks (a progress bar redraws itself after a carriage
+    return) comes out as the lines an editor shows: it is broken there only after its words are gone."""
+    out, chatter, after_failure = [], 0, False
+    for line in lines:
+        if after_failure and not LOG_LINE_START.match(line):
+            chatter += 1
+            continue
+        if chatter:
+            out.append(f"<{chatter} lines of the voice model's output left out>")
+            chatter = 0
+        after_failure = bool(VOICE_FAILED.search(line))
+        out += words_left_out(line).splitlines() or ['']
+    if chatter:
+        out.append(f"<{chatter} lines of the voice model's output left out>")
+    return out
+
+
+def without_words(node):
+    """A JSON document (logs/preflight.json) with each text in it through words_left_out(): there a component that
+    stopped says what its log ended with."""
+    if isinstance(node, dict):
+        return {key: without_words(value) for key, value in node.items()}
+    if isinstance(node, list):
+        return [without_words(value) for value in node]
+    return words_left_out(node) if isinstance(node, str) else node
 
 
 def run_python(python, code, timeout=120):
@@ -2041,7 +2785,9 @@ def system_report(cfg, emb, vis):
 def diagnose(cfg, emb=None, vis=None, tools=None, tools_error=None, services=(), agents=(), held_iot=(), out=print):
     """python launch.py --diagnose: one zip in logs/ to attach to a help request — the pre-flight run now (the report of
     her last start too), the last 200 lines of each log, settings.json without keys, Python/driver versions, free disk
-    and GPU memory. No .env, and every secret value this install holds is cut from all of it. Returns its path."""
+    and GPU memory. No .env, every secret value this install holds is cut from all of it, and the logs and the report
+    of her last start leave out what she heard, what she said and what people wrote her (log_for_zip, without_words).
+    Returns its path."""
     LOGS.mkdir(exist_ok=True)
     path = LOGS / f'diagnose-{datetime.now():%Y%m%d-%H%M%S}.zip'
     secrets = known_secrets()
@@ -2060,12 +2806,23 @@ def diagnose(cfg, emb=None, vis=None, tools=None, tools_error=None, services=(),
         bundle.writestr('README.txt', f'{APP} diagnose bundle (launch.py --diagnose). preflight-now.json: the checks run '
                                       'just now; preflight-last-start.json: what her last start saw; logs/: the last 200 '
                                       'lines of each log; settings.json: without keys; system.txt: versions, GPU, disk. '
-                                      'brain/.env is never included, and known secrets are replaced by <removed>.\n')
+                                      'brain/.env is never included, and known secrets are replaced by <removed>. '
+                                      'The logs leave out what she heard, what she said and what people wrote her (each '
+                                      'line keeps its time and event), but a log can still hold personal details (names, '
+                                      'places, folders): read this zip before you post it publicly, or send it '
+                                      'privately.\n')
         bundle.writestr('preflight-now.json', redact(json.dumps(now, ensure_ascii=False, indent=2), secrets))
         if PREFLIGHT.is_file():
-            bundle.writestr('preflight-last-start.json', redact(PREFLIGHT.read_text('utf-8', errors='replace'), secrets))
+            try:
+                last = json.dumps(without_words(json.loads(PREFLIGHT.read_text('utf-8', errors='replace'))),
+                                  ensure_ascii=False, indent=2)
+            except (OSError, ValueError) as error:       # half written: what is in it cannot be checked
+                last = f'unreadable: {error}\n'
+            bundle.writestr('preflight-last-start.json', redact(last, secrets))
         for log in sorted(LOGS.glob('*.log')):
-            bundle.writestr(f'logs/{log.name}', redact('\n'.join(tail_lines(log)) + '\n', secrets))
+            # Read further back than the 200 lines kept: voice model output that begins above them is still known.
+            lines = log_for_zip(tail_lines(log, 400))[-200:]
+            bundle.writestr(f'logs/{log.name}', redact('\n'.join(lines) + '\n', secrets))
         try:
             settings = json.loads((ROOT / 'settings.json').read_text('utf-8-sig'))
             bundle.writestr('settings.json', redact(json.dumps(scrub(settings), ensure_ascii=False, indent=2), secrets))
@@ -2122,18 +2879,46 @@ def core_services(cfg, emb, vis):
     return out
 
 
+def stop_reason(error):
+    """What stopped the launcher, for its log: "Ctrl+C" for the console's own interrupt (a KeyboardInterrupt without a
+    text: every Ctrl+C on Windows), else the name of the signal that asked (SIGTERM from --stop, SIGHUP from a closed
+    terminal, SIGINT from Ctrl+C in a Linux terminal)."""
+    return str(error.args[0]) if error.args else 'Ctrl+C'
+
+
 def write_instance(all_services):
     LOGS.mkdir(exist_ok=True)
-    INSTANCE.write_text(json.dumps({
+    record = {
         'app': APP, 'launcher_pid': os.getpid(), 'started_at': datetime.now().isoformat(timespec='seconds'),
-        'processes': [{'name': s.name, 'pid': s.proc.pid, 'exe': s.exe, 'cmd': ' '.join(s.cmd), 'kind': s.kind}
-                      for s in all_services if s.started_by_me and s.proc is not None and s.proc.poll() is None]},
-        ensure_ascii=False, indent=2), 'utf-8')
+        'processes': [],
+    }
+    if sys.platform == 'linux':
+        record['boot_id'] = linux_boot_id()
+    for svc in all_services:
+        if not svc.started_by_me or svc.proc is None or svc.proc.poll() is not None:
+            continue
+        row = {'name': svc.name, 'pid': svc.proc.pid, 'exe': svc.exe, 'cmd': ' '.join(svc.cmd), 'kind': svc.kind}
+        if sys.platform == 'linux':
+            proc = proc_stat(PROC / str(svc.proc.pid))
+            if proc is None or proc['ppid'] != os.getpid() or proc['state'] == b'Z':
+                continue
+            row['start'] = proc['start']
+        record['processes'].append(row)
+    data = json.dumps(record, ensure_ascii=False, indent=2)
+    if sys.platform == 'linux':
+        temp = INSTANCE.with_suffix(f'.{os.getpid()}.tmp')
+        temp.write_text(data, 'utf-8', errors='backslashreplace')
+        temp.replace(INSTANCE)
+    else:
+        INSTANCE.write_text(data, 'utf-8')
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--check', action='store_true', help='validate config, environments, imports and files; start nothing')
+    parser.add_argument('--stop', action='store_true', help="stop this folder's running OpenAmika stack")
+    parser.add_argument('--is-running', action='store_true',
+                        help="check whether this folder's stack is running (exit 0 stopped, 1 running, 2 error)")
     parser.add_argument('--no-browser', action='store_true')
     parser.add_argument('--pet', action='store_true', help='open her desktop pet window (pet.py) instead of the browser page')
     parser.add_argument('--wipe-memory', action='store_true',
@@ -2149,6 +2934,10 @@ def main():
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     except Exception:
         pass
+    if args.is_running:
+        sys.exit(is_running())
+    if args.stop:
+        sys.exit(stop_stack())
     settings_path = ROOT / 'settings.json'
     if not settings_path.is_file():
         if args.diagnose:          # the most common first-day problem is exactly this: the zip still helps
@@ -2214,7 +3003,24 @@ def main():
     if dashboard:
         dashboard.start()
     watchers = []
+    handlers = {}
+    stop_signal = None
+    starting_service = False
+    cleaning_up = False
+
+    def request_stop(signum, _frame):
+        nonlocal stop_signal
+        if stop_signal is None and not cleaning_up:
+            stop_signal = signal.Signals(signum).name
+            if not starting_service:
+                raise KeyboardInterrupt(stop_signal)
+
     try:
+        if os.name != 'nt':
+            for signo in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                if signo == signal.SIGHUP and signal.getsignal(signo) == signal.SIG_IGN:
+                    continue
+                handlers[signo] = signal.signal(signo, request_stop)
         log(f'launcher started ({ROOT})')
         procs = list_processes()
         state['grace'] = grace_cleanup(procs)
@@ -2246,6 +3052,23 @@ def main():
             for svc in everything:
                 svc.poll()
 
+        def start(svc):
+            nonlocal starting_service
+            # Keep the Popen handle even when a stop arrives while the child is being spawned.
+            starting_service = True
+            try:
+                svc.start()
+            finally:
+                starting_service = False
+            if stop_signal is not None:
+                raise KeyboardInterrupt(stop_signal)
+            if svc.state == 'starting':
+                if sys.platform == 'linux':
+                    write_instance(everything)     # include services started before the other cores are ready
+                watcher = LogWatch(svc)
+                watchers.append(watcher)
+                watcher.start()
+
         # services and agents first, in parallel, so the brain finds its helpers already up
         for svc in services + agents:
             state['phase'] = f'starting {svc.name}…'
@@ -2253,10 +3076,7 @@ def main():
                 dep = next((s for s in services if s.name == svc.after), None)
                 if dep is not None and dep.state == 'starting':
                     dep.wait_up(tick=tick)
-            svc.start()
-            if svc.state == 'starting':
-                watchers.append(LogWatch(svc))
-                watchers[-1].start()
+            start(svc)
         def explain():
             """Each core row that is not up says why; an up brain that cannot answer says that (item 33)."""
             for svc in cores:
@@ -2268,10 +3088,8 @@ def main():
         # the core, in order, each waiting for its health check — a failure is a red row, not a stop
         for svc in cores:
             state['phase'] = f'starting {svc.name}…'
-            svc.start()
+            start(svc)
             if svc.state == 'starting':
-                watchers.append(LogWatch(svc))
-                watchers[-1].start()
                 svc.wait_up(tick=tick)
             explain()
         state['phase'] = 'waiting for services…'
@@ -2320,10 +3138,7 @@ def main():
                             dep = next((s for s in services if s.name == svc.after), None)
                             if dep is not None and dep.state == 'starting':
                                 dep.wait_up(tick=tick)
-                        svc.start()
-                        if svc.state == 'starting':
-                            watchers.append(LogWatch(svc))
-                            watchers[-1].start()
+                        start(svc)
                     report.iot_accepted(iot_rules().IOT_DISCLAIMER_VERSION, [s.name for s in late])
                     report.save()
             if time.monotonic() - last_live > 5:         # rows whose light comes from their own health JSON
@@ -2347,10 +3162,9 @@ def main():
                     else:
                         log(f'{svc.name}: retrying once')
                     time.sleep(3.0)
-                    svc.start()
-                    if svc.state == 'starting':
-                        watchers.append(LogWatch(svc))
-                        watchers[-1].start()
+                    if os.name != 'nt':
+                        svc.stop()    # a failed group leader may have left children behind
+                    start(svc)
             changed = before != [(s.name, s.state) for s in everything]
             if changed or time.monotonic() - last_instance > 60:
                 if changed:
@@ -2360,23 +3174,39 @@ def main():
                     report.save()
                 write_instance(everything)
                 last_instance = time.monotonic()
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as error:
         state['phase'] = 'stopping everything started here…'
-        log('Ctrl+C: stopping everything started here')
+        log(f'{stop_reason(error)}: stopping everything started here')
     finally:
+        cleaning_up = True
         for watcher in watchers:
             watcher.stop_flag.set()
         for svc in reversed(everything):
             svc.stop()
         try:
-            INSTANCE.unlink()
-        except OSError:
+            if sys.platform != 'linux' or json.loads(INSTANCE.read_text('utf-8')).get('launcher_pid') == os.getpid():
+                INSTANCE.unlink()
+        except (OSError, ValueError, AttributeError):
             pass
         if dashboard:
             dashboard.stop_flag.set()
             dashboard.join(timeout=2)
-        print(plain_summary(state))
-        print(f'{APP} stopped.')
+        for signo, handler in handlers.items():
+            signal.signal(signo, handler)
+        try:
+            print(plain_summary(state))
+            print(f'{APP} stopped.')
+        except OSError:
+            if os.name == 'nt':
+                raise
+            # Linux: her terminal is gone (its window closed, and SIGHUP stopped her). Everything is stopped; what is
+            # left to print would fail the same way (EIO) and read as a launcher that could not start: it goes nowhere.
+            try:
+                null = os.open(os.devnull, os.O_WRONLY)
+                os.dup2(null, 1)
+                os.dup2(null, 2)
+            except OSError:
+                pass
 
 
 def keep_window_open(code, failed):
@@ -2388,7 +3218,7 @@ def keep_window_open(code, failed):
     if not code or not (failed or from_bat):
         return
     print(f'{APP} stopped with exit code {code}. The launcher log: {LOGS / "launcher.log"} '
-          f'(each part of her writes its own logs\\<name>.log next to it)', file=sys.stderr, flush=True)
+          f'(each part of her writes its own {os.path.join("logs", "<name>.log")} next to it)', file=sys.stderr, flush=True)
     if from_bat and sys.stdin is not None and sys.stdin.isatty():
         try:
             input('Press Enter to close this window.')

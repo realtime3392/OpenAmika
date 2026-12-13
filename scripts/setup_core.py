@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: MIT
 """Set up OpenAmika's core on this PC: her brain, her ears (speech recognition), her memory (the embedder) and her eyes
 (the camera), with the models they load, settings.json and brain/.env. Her voice and her Live2D model come next, from
-scripts/setup_tts.py. Windows runs this through scripts/setup_windows.ps1, which finds Python 3.11 first.
+scripts/setup_tts.py. The Windows and Linux wrappers find Python 3.11 first.
 
     powershell -ExecutionPolicy Bypass -File scripts\\setup_windows.ps1   # Windows (finds Python 3.11, runs this)
+    ./scripts/setup_linux.sh                                            # Linux
     py -3.11 scripts\\setup_core.py                                      # the same, by hand
     ... --cpu            no NVIDIA GPU: CPU builds (speech recognition and memory run on the CPU, slower)
     ... --vision on|off  her eyes (the camera): auto (default) installs them when the GPU has 16 GB or more
@@ -27,7 +28,16 @@ What it makes, all inside this folder and all git-ignored:
     envs/vision    + torch + vision/requirements.txt: her eyes (Qwen3-VL-2B); only with --vision on / a 16 GB GPU
     speech/models/ SenseVoiceSmall (~940 MB) by scripts/download_sensevoice.py, every file pinned by SHA-256
     the Hugging Face cache (HF_HOME, by default ~/.cache/huggingface): BAAI/bge-m3 (~2.3 GB), and
-                   Qwen/Qwen3-VL-2B-Instruct (~4.3 GB) with her eyes, so the first start does not wait for them
+                   Qwen/Qwen3-VL-2B-Instruct (~4.3 GB) with her eyes, so the first start does not wait for them. Both
+                   come at the commit scripts/default_models.manifest.json pins, every file checked against its
+                   pinned size and SHA-256, from a mirror (HF_ENDPOINT) too. A file at a pinned path whose bytes are
+                   not the pinned ones is deleted and downloaded again; a file or folder found in that commit's
+                   folder of the cache that the commit does not have is moved out of it, into
+                   models--<org>--<name>/openamika-set-aside/<commit>/ (a loader may take it for part of the model;
+                   the cache is shared, so it is moved, not deleted, and huggingface_hub's cache listing does not
+                   count it). A model chosen in settings.json instead is not pinned (it comes from its repository's
+                   main branch); one named like a pinned model in another case, or with a space or a slash around
+                   it, is the pinned model
     settings.json  from settings.example.json, pointing at these environments (an existing one is never changed);
                    written after the environments, so a run stopped half-way never leaves it naming missing ones
     brain/.env     from .env.example: your OpenRouter key goes there, or into the first-run wizard on the Use page
@@ -36,8 +46,8 @@ Every step prints what it does; the summary at the end has one row per part (OK,
 failed, each with its fix) and the exit code is 1 if any row is !! (130 after Ctrl-C). Running it again is the fix
 for almost everything: what is installed and working is checked and skipped (pip runs again only when a requirements
 file changed, or with --reinstall; a package that is installed but no longer imports is installed again), and the
-downloads resume (the big weight files of the two Hugging Face models are fetched here first, through a .part file
-that a re-run continues, with the speed and the size left on screen). An environment folder made with
+downloads resume (the files of the two Hugging Face models are fetched here, each through a .part file that a re-run
+continues, with the speed and the size left on screen). An environment folder made with
 `conda create -p envs\\<name>` (the earlier README) is used as it is. Python 3.11 is the tested one; 3.12 works too
 (every pinned package has wheels for it). 3.13 and newer cannot run her voice server: it pins numpy 1.26.4
 (GPT-SoVITS needs numpy<2), which has no wheels for them. Only the standard library is needed to run this; it shares
@@ -57,18 +67,21 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import setup_tts as base  # noqa: E402  (shared helpers: run, pip, Steps, the summary rows)
-from setup_tts import ROWS, IS_MAC, IS_WIN, SetupError, log, long_folder_warning, row, too_long_hint  # noqa: E402
+from setup_tts import ROWS, IS_LINUX, IS_MAC, IS_WIN, SetupError, log, long_folder_warning, row, too_long_hint  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
 ENVS = ROOT / "envs"
@@ -85,6 +98,14 @@ VISION_MIN_MIB = 15000        # "auto" gives her eyes to cards of 16 GB and more
 EMBED_MODEL_DEFAULT = "BAAI/bge-m3"
 VISION_MODEL_DEFAULT = "qwen3-vl-2b"
 VLM_SERVICE = Path(__file__).resolve().parent.parent / "vision" / "vlm_service.py"   # its MODELS: key -> repository
+# The two default models at pinned commits, with the size and SHA-256 of every file their loaders read and the names of
+# the commit's other files. The services load these snapshots through pinned_snapshot too (brain/embed_server.py,
+# vision/vlm_service.py).
+MODEL_PINS = Path(__file__).resolve().with_name("default_models.manifest.json")
+OS_FILES = (".ds_store", "thumbs.db", "desktop.ini")   # what Finder and Explorer write into a folder by themselves
+# The bit Windows sets in the tag of a reparse point that stands for another path: a symbolic link, a junction. A folder
+# that a cloud drive keeps (OneDrive) has a reparse point too, without that bit: it is a folder like any other.
+NAME_SURROGATE = 0x20000000
 # settings.json interpreter -> (the envs\ folder this script makes for it, the summary row of that environment)
 SETTINGS_ENVS = {"brain_python": ("brain", "brain"), "speech_python": ("speech", "speech recognition"),
                  "embedder.python": ("embed", "memory (embedder)"), "vision.python": ("vision", "vision (her eyes)")}
@@ -101,8 +122,7 @@ PYTHON_NEEDED = ("OpenAmika needs Python 3.11 (3.12 works too): install 3.11 fro
 # name, folder under envs/, requirements, torch packages, modules that must import
 ENV_SPECS = {
     "brain": ("brain", "brain/requirements.txt", (),
-              ["flask", "flask_cors", "flask_socketio", "socketio", "requests", "dotenv", "numpy", "mcp", "google.genai",
-               "tzdata"]),
+              ["flask", "flask_socketio", "socketio", "requests", "dotenv", "numpy", "mcp", "google.genai", "tzdata"]),
     "speech": ("speech", "speech/requirements.txt", ("torch", "torchaudio"),
                ["torch", "torchaudio", "soundfile", "numpy", "fastapi", "uvicorn", "funasr", "modelscope", "silero_vad",
                 "socketio", "aiohttp", "multipart"]),
@@ -150,7 +170,9 @@ print("PROBE " + json.dumps({"ok": out, "bad": bad, "broken": broken}))
 def rel(path: Path) -> str:
     """A path as settings.json and the messages write it: relative to this folder when it is inside it."""
     try:
-        return str(path.resolve().relative_to(ROOT))
+        # A POSIX venv's bin/python often points outside the checkout. The
+        # symlink's own path is what starts Python inside that environment.
+        return str(Path(os.path.abspath(path)).relative_to(ROOT))
     except ValueError:
         return str(path)
 
@@ -271,15 +293,15 @@ def zip_outer(root: Path) -> Optional[Path]:
 
 
 def caller_dir() -> Path:
-    """The folder of the window that started the setup: setup_windows.ps1 passes it in OPENAMIKA_CALLER_DIR (it
-    changes into this folder before it runs Python), else the current folder."""
-    given = os.environ.get("OPENAMIKA_CALLER_DIR", "").strip()
+    """The setup wrapper's original working directory, else the current folder."""
+    given = os.environ.get("OPENAMIKA_CALLER_DIR")
     return Path(given) if given else Path.cwd()
 
 
 def caller_shell() -> str:
-    """'cmd', 'bash' (Git Bash / MSYS) or 'powershell' (the default): which form of cd the summary prints.
-    setup_windows.ps1 passes the name of the program that started it in OPENAMIKA_CALLER_SHELL."""
+    """The caller's shell, used for copyable commands in the summary."""
+    if not IS_WIN:
+        return "bash"
     given = os.environ.get("OPENAMIKA_CALLER_SHELL", "").strip().lower()
     if given.startswith("cmd"):
         return "cmd"
@@ -293,6 +315,8 @@ def cd_command(root: Path, shell: str) -> str:
     if shell == "cmd":
         return f'cd /d "{root}"'
     if shell == "bash":
+        if not IS_WIN:
+            return f"cd -- {shlex.quote(str(root))}"
         text = str(root).replace("\\", "/")
         if len(text) > 1 and text[1] == ":":
             text = "/" + text[0].lower() + text[2:]
@@ -317,7 +341,7 @@ def folder_notes(root: Path, caller: Path, shell: str) -> tuple[list[str], str]:
             notes.append(f"Your window is in {caller}, not in the OpenAmika folder: run {cd} before the next commands.")
     elif outer is not None:
         cd = cd_command(root, shell)
-    if shell == "bash":
+    if IS_WIN and shell == "bash":
         notes.append("This window is Git Bash: run the next commands in PowerShell instead (in the OpenAmika folder, "
                      "right-click an empty spot and choose Open in Terminal).")
     return notes, cd
@@ -325,9 +349,9 @@ def folder_notes(root: Path, caller: Path, shell: str) -> tuple[list[str], str]:
 
 # ---- the Hugging Face token -------------------------------------------------------------------------------------
 def hf_token_file() -> Path:
-    """Where `hf auth login` keeps the token: HF_TOKEN_PATH, else "token" in HF_HOME (~/.cache/huggingface)."""
-    home = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
-    return Path(os.environ.get("HF_TOKEN_PATH") or os.path.join(home, "token"))
+    """Where `hf auth login` keeps the token: HF_TOKEN_PATH, else "token" in the Hugging Face home (HF_HOME, else
+    $XDG_CACHE_HOME/huggingface, else ~/.cache/huggingface), the file scripts/setup_tts.py reads it from."""
+    return base.hf_token_file()
 
 
 def console_input() -> bool:
@@ -372,8 +396,9 @@ def ask_hf_token(args: argparse.Namespace, ask=None, check=None) -> tuple[str, s
     if token:
         return "OK ", f"from {where}: the model downloads run at full speed"
     if args.check or args.no_token_prompt or not console_input():
+        export = '$env:HF_TOKEN = "hf_..."' if IS_WIN else 'export HF_TOKEN="hf_..."'
         return "-- ", (f"none (optional: Hugging Face may throttle the downloads without one; make a free Read token at "
-                       f"{HF_TOKEN_PAGE} and set $env:HF_TOKEN = \"hf_...\" before the setup)")
+                       f"{HF_TOKEN_PAGE} and run {export} before the setup)")
     print("\n[setup] Optional: a free Hugging Face token makes the model downloads much faster (without one,\n"
           "        Hugging Face can slow them to about 50 KB/s). Make one at " + HF_TOKEN_PAGE + "\n"
           "        (Create new token, type Read), copy it, paste it here (right-click or Ctrl+V: it stays hidden)\n"
@@ -436,11 +461,10 @@ def make_env(folder: Path, base_py: list[str]) -> tuple[Path, str]:
     else:
         clear = folder.is_dir() and any(folder.iterdir())
     folder.parent.mkdir(parents=True, exist_ok=True)
-    base.run(base_py + ["-m", "venv", *(["--clear"] if clear else []), str(folder)])
+    base.create_venv(base_py, folder, clear)
     vpy = env_python(folder)
     if not base.pip_works(vpy):
-        raise SetupError(f"{rel(folder)} was created without pip" +
-                         (" (Debian/Ubuntu: sudo apt install python3.11-venv)" if sys.platform.startswith("linux") else ""))
+        raise SetupError(f"{rel(folder)} was created without pip" + base.venv_hint(base.py_version(base_py)))
     base.run([str(vpy), "-m", "pip", "install", "--disable-pip-version-check", "-q", "-U", "pip", "wheel"])
     v = base.py_version([str(vpy)]) or (0, 0, 0)
     return vpy, f"Python {'.'.join(map(str, v))}, {'created again' if clear else 'created'}"
@@ -535,9 +559,308 @@ def ensure_speech_model(args: argparse.Namespace) -> None:
 
 
 def hub_cache() -> Path:
-    """The Hugging Face hub cache: HF_HUB_CACHE, else "hub" in HF_HOME (by default ~/.cache/huggingface/hub)."""
-    home = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
-    return Path(os.environ.get("HF_HUB_CACHE") or os.path.join(home, "hub"))
+    """The Hugging Face hub cache, found the way huggingface_hub finds it, so the checked downloads land where the
+    services' loaders look: HF_HUB_CACHE (or the older HUGGINGFACE_HUB_CACHE), else "hub" in HF_HOME, else
+    $XDG_CACHE_HOME/huggingface/hub, else ~/.cache/huggingface/hub; ~ and environment variables in them are expanded,
+    as there (a variable set to nothing counts as not set). The Hugging Face home is base.hf_home: the saved token is
+    looked for in the same folder."""
+    hub = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE") or os.path.join(base.hf_home(), "hub")
+    return Path(os.path.expandvars(os.path.expanduser(hub)))
+
+
+def model_pins(path: Optional[Path] = None) -> dict:
+    """{repository: (commit, {path in it: (size, sha256)}, {its other paths})} of the default models
+    (default_models.manifest.json): the files their loaders read, and the names of the commit's other files ("unread":
+    no loader here reads them, and they are never downloaded)."""
+    path = path or MODEL_PINS
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        pins = {}
+        for repo, pin in data["models"].items():
+            unread = pin.get("unread", [])
+            if not isinstance(unread, list):
+                raise TypeError(f"the unread files of {repo} are not a list")
+            pins[str(repo)] = (str(pin["revision"]),
+                               {str(p): (int(e[0]), str(e[1]).lower()) for p, e in pin["files"].items()},
+                               frozenset(str(p) for p in unread))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError) as e:
+        raise SetupError(f"{path} cannot be read ({type(e).__name__}: {e}); restore it (git checkout -- scripts) and "
+                         "run this again") from e
+    for repo, (commit, files, unread) in pins.items():
+        odd = [p for p, (size, sha) in files.items() if size < 0 or not re.fullmatch(r"[0-9a-f]{64}", sha)
+               or not re.fullmatch(r"[\w.-]+(/[\w.-]+)*", p) or ".." in p.split("/")]
+        odd += [p for p in sorted(unread)
+                if p in files or not re.fullmatch(r"[\w.-]+(/[\w.-]+)*", p) or ".." in p.split("/")]
+        if not re.fullmatch(r"[0-9a-f]{40}", commit) or not files or odd:
+            raise SetupError(f"{path}: the pin of {repo} needs a 40-character commit and a size and SHA-256 for each of "
+                             f"its files{f' ({odd[0]})' if odd else ''}; restore it (git checkout -- scripts) and run "
+                             "this again")
+    return pins
+
+
+def repo_key(repo: str) -> str:
+    """A repository id as it is compared with a pin: in lower case, as the Hub compares ids ("baai/bge-m3" names
+    BAAI/bge-m3 there), and without the spaces and slashes that settings.json may hold around it (" BAAI/bge-m3/",
+    which the Hub would refuse)."""
+    return str(repo).strip().strip("/").strip().lower()
+
+
+def pinned_repo(repo: str, pins: dict) -> Optional[str]:
+    """The id a pin in pins is kept under for repo, compared through repo_key, so a default model named another way
+    in settings.json is still the pinned one; None for a model without a pin."""
+    want = repo_key(repo)
+    return next((key for key in pins if repo_key(key) == want), None)
+
+
+class NotSetAside(SetupError):
+    """A file or folder that a pinned model does not have at its commit is in its folder and could not be moved out of
+    it: the folder is not handed to a loader, and running again will not help until it is gone."""
+
+
+class NotAsPinned(SetupError):
+    """pinned_snapshot without fetch (a check, an offline start) found the snapshot folder of a pinned model other
+    than its commit has it: a file or folder the commit does not have, or a pinned file missing or different. A run
+    that may fetch puts that right. brief says what is amiss in a few words, without the folder's path, for a report
+    of one line (brain/embed_server.py --check, the launcher's pre-flight row); missing_folder: the snapshot folder is
+    not there at all, so nothing of the model is downloaded yet."""
+
+    def __init__(self, message: str, brief: str, missing_folder: bool = False) -> None:
+        super().__init__(message)
+        self.brief, self.missing_folder = brief, missing_folder
+
+
+def amount(size: int) -> str:
+    """A download's size in words: '964 bytes', '12 MB', '2.3 GB'."""
+    return f"{size:,} bytes" if size < 1e6 else f"{size / 1e6:,.0f} MB" if size < 1e9 else f"{size / 1e9:.1f} GB"
+
+
+SET_ASIDE = "openamika-set-aside"     # models--<org>--<name>/openamika-set-aside/<commit>/: what was moved out
+
+
+class Ledger(base.Verified):
+    """The hashes of a pinned model's files, remembered by size and modification time (base.Verified), for
+    pinned_snapshot. keep=False (a check, an offline start): nothing is written, the ledger included; the hashes made
+    are kept in memory for that run. A ledger that cannot be written (a read-only or full disk, a file another program
+    holds) stops nothing: one line says so, and a later run hashes those files again."""
+
+    def __init__(self, path: Path, keep: bool = True) -> None:
+        super().__init__(path)
+        self.keep, self.unwritable = keep, False
+
+    def save(self) -> None:
+        if not self.keep or self.unwritable:
+            return
+        try:
+            super().save()
+        except OSError as e:
+            self.unwritable = True
+            log(f"the hashes of the files just checked could not be remembered in {self.path} ({type(e).__name__}: "
+                f"{e}): the next start hashes them again")
+
+
+def foreign_paths(snap: Path, files: dict, unread: frozenset) -> list[str]:
+    """What a pinned snapshot folder holds that is not at the pinned commit, as paths relative to it ('/' between
+    folders, and at the end of a folder's own path): not a pinned file, not one of the commit's other files (unread),
+    not a folder the commit has, not the .part file of a pinned file whose download a re-run continues, not a file
+    Finder or Explorer writes into any folder. A loader takes the folder as the model and reads whichever of the files
+    it looks for are there (a model.safetensors before pytorch_model.bin, the chat template of a
+    processor_config.json before chat_template.json), so any of these may be read as part of the model. A folder
+    counts too, even an empty one (sentence-transformers takes a folder named adapter_config.json for an adapter's
+    settings, and the load fails); one the commit does not have is a single path here, with all it holds. Names
+    compare as the file system compares them (without case on Windows). A link to a folder (a symbolic link, a
+    Windows junction) is a path like a file: it is never walked into. A folder that a cloud drive keeps is walked
+    like any other."""
+    known = {os.path.normcase(p) for p in (*files, *unread, *(f + ".part" for f in files))}
+    folders = {os.path.normcase(p[:i]) for p in (*files, *unread) for i, c in enumerate(p) if c == "/"}
+    found: list[str] = []
+
+    def walk(folder: str, prefix: str) -> None:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                rel = prefix + entry.name
+                # a Windows junction is a folder to is_dir(); its reparse tag tells that it is a link (NAME_SURROGATE)
+                link = getattr(entry.stat(follow_symlinks=False), "st_reparse_tag", 0) & NAME_SURROGATE
+                if entry.is_dir(follow_symlinks=False) and not link:
+                    if os.path.normcase(rel) in folders:
+                        walk(entry.path, rel + "/")
+                    else:
+                        found.append(rel + "/")
+                elif os.path.normcase(rel) not in known and entry.name.lower() not in OS_FILES:
+                    found.append(rel)
+
+    if snap.is_dir():
+        walk(str(snap), "")
+    return sorted(found)
+
+
+def literal_path(folder: Path, rel: str) -> str:
+    """folder/rel with every name of rel taken as it is listed, for moving exactly that file or folder. In a plain
+    path Windows drops a dot or a space at the end of a name: the path of a file listed as "config.json." names
+    config.json, and moving it moves that other file, the pinned one. A path with the extended-length prefix is taken
+    as it is (and may be longer than 260 characters)."""
+    parts = rel.rstrip("/").split("/")
+    if not IS_WIN:
+        return os.path.join(folder, *parts)
+    root, prefix = os.path.abspath(folder), "\\\\?\\"
+    if not root.startswith(prefix):
+        root = prefix + "UNC" + root[1:] if root.startswith("\\\\") else prefix + root      # \\server\share\... too
+    return "\\".join([root, *parts])
+
+
+def plain_folder(path: str) -> bool:
+    """path (as literal_path makes it) is a folder of its own: not a link to one (a symbolic link, a junction), not a
+    file, not missing."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and not getattr(st, "st_reparse_tag", 0) & NAME_SURROGATE
+
+
+def held(path: str) -> Optional[int]:
+    """How many bytes a file or a folder (with all it holds) takes; a link counts as itself, never what it points
+    at. None when some of it cannot be read (a folder inside that may not be listed): the size is only said in a
+    line, so nothing waits on it. The folder is walked from a list, not by calling itself, so a tree of any depth
+    is measured."""
+    total, todo = 0, [path]
+    while todo:
+        here = todo.pop()
+        try:
+            if plain_folder(here):
+                with os.scandir(here) as entries:
+                    todo.extend(here.rstrip("\\/") + os.sep + entry.name for entry in entries)
+            else:
+                total += os.lstat(here).st_size
+        except OSError:
+            return None
+    return total
+
+
+def set_aside(folder: Path, commit: str, snap: Path, rel: str) -> Path:
+    """Move rel (a path in the snapshot folder snap, as foreign_paths names it: a file, a folder with all it holds, or
+    a link, which moves as a link and never touches what it points at) to the same path under
+    folder/openamika-set-aside/<commit>/, where no loader looks: a rename within the model's folder of the cache, so
+    nothing is copied and nothing is lost. A name already taken there gets " (2)", " (3)", ... at its end. So does a
+    folder on the way there that is not a folder of its own there: what was set aside under its name earlier may be
+    a link (a move through it would land in the folder it points at, another program's) or a file. Returns where it
+    went."""
+    parts = rel.rstrip("/").split("/")
+    aside = folder / SET_ASIDE / commit
+    inside, name = parts[:-1], parts[-1]
+    for at, part in enumerate(inside):
+        taken, count = part, 1
+        while (os.path.lexists(literal_path(aside, "/".join([*inside[:at], taken])))
+               and not plain_folder(literal_path(aside, "/".join([*inside[:at], taken])))):
+            count += 1
+            taken = f"{part} ({count})"
+        inside[at] = taken
+    os.makedirs(literal_path(aside, "/".join(inside)) if inside else literal_path(aside.parent, aside.name),
+                exist_ok=True)
+    taken, count = name, 1
+    while os.path.lexists(literal_path(aside, "/".join([*inside, taken]))):
+        count += 1
+        taken = f"{name} ({count})"
+    os.rename(literal_path(snap, rel), literal_path(aside, "/".join([*inside, taken])))
+    return aside.joinpath(*inside, taken)
+
+
+def pinned_snapshot(repo: str, ledger: Path, fetch: bool = False,
+                    pins: Optional[dict] = None) -> Optional[tuple[Path, int]]:
+    """(the snapshot folder, how many files were downloaded now) of a default model at the commit OpenAmika pins:
+    models--<org>--<name>/snapshots/<commit>/ in the Hugging Face cache, with every pinned file in it checked against
+    its size and SHA-256 (hashes remembered in `ledger` by size and modification time, so a later run does not hash
+    gigabytes again; a ledger that cannot be written stops nothing, Ledger), and nothing else in it that a loader may
+    read as part of the model (foreign_paths: a model.safetensors that a mirror served under that commit, say). None
+    for a model without a pin: one chosen in settings.json.
+
+    repo is compared with the pins through pinned_repo ("baai/bge-m3" and " BAAI/bge-m3/" are BAAI/bge-m3), and the
+    pin's own spelling names the folder and the address.
+
+    With fetch, a file or folder the commit does not have is moved out of the snapshot folder into
+    models--<org>--<name>/openamika-set-aside/<commit>/ (set_aside: a link as a link, never what it points at; the
+    cache is shared with other programs, so what the commit does not have is moved, never deleted; NotSetAside when
+    it cannot be moved): first, and once more at the end, since the hashing and the downloads in between take their
+    time. huggingface_hub's cache listing does not count the set-aside folder, so the line that says where it went
+    gives its size. A file that is missing or different comes from <repo>/resolve/<commit>/<path> (from the mirror
+    HF_ENDPOINT names, if one is set) through a .part file that a re-run continues, and takes its place only once it
+    matches; a file at a pinned path whose bytes are not the pinned ones is deleted first (a link there is removed,
+    not what it points at), so no loader ever gets it. config.json comes last, so an interrupted download never looks
+    like a model to a plain "is it cached" check. Once every file matches, refs/main names the commit if the cache has
+    no refs/main yet (a load by name, offline, then finds it too). Without fetch (a check, an offline start) nothing is
+    written at all, the ledger included (the hashes made are kept in memory for that run): a missing or different
+    file, or a file or folder the commit does not have, raises NotAsPinned (a SetupError that also says it in a few
+    words, and whether the snapshot folder is there at all); a download that fails raises SetupError
+    (IntegrityError when the bytes that came are not the pinned ones: they are deleted, never kept)."""
+    pins = model_pins() if pins is None else pins
+    repo = pinned_repo(repo, pins)              # the id the pin names: its folder in the cache, its address
+    if repo is None:
+        return None
+    commit, files, unread = pins[repo]
+    folder = hub_cache() / f"models--{repo.replace('/', '--')}"
+    snap = folder / "snapshots" / commit
+
+    def only_the_commit() -> None:
+        """Nothing in the folder but what the commit has: named without fetch, set aside with it."""
+        extra = foreign_paths(snap, files, unread)
+        if extra and not fetch:
+            one = len(extra) == 1
+            kinds = sorted({"folder" if rel.endswith("/") else "file" for rel in extra})
+            what = f"a {kinds[0]}" if one else f"{len(extra)} {'s and '.join(kinds)}s"     # "3 files and folders"
+            names = ", ".join(extra[:3]) + (", ..." if len(extra) > 3 else "")
+            raise NotAsPinned(f"{snap} holds {what} that {repo} does not have at its pinned commit and that a loader "
+                              f"may read as part of the model ({names}): move " + ("it" if one else "them")
+                              + " out of that folder",
+                              brief=f"its snapshot folder holds {what} that the pinned commit does not have ({names})")
+        for rel in extra:
+            kind = "folder" if rel.endswith("/") else "file"
+            size = held(literal_path(snap, rel))
+            try:
+                went = set_aside(folder, commit, snap, rel)  # with all it holds; a link as a link
+            except OSError as e:                            # another program has it open, say
+                raise NotSetAside(f"{snap} holds a {kind} that {repo} does not have at its pinned commit and that a "
+                                  f"loader may read as part of the model ({rel}), and it could not be moved to "
+                                  f"{folder / SET_ASIDE / commit} ({type(e).__name__}: {e}): move it out of that "
+                                  "folder") from e
+            # its size, since huggingface_hub's cache listing (hf cache scan) does not count the set-aside folder
+            said = amount(size) if size is not None else "its size could not be read"
+            log(f"moved {rel} out of {snap} to {went} ({said}): {repo} has no such {kind} at its pinned "
+                "commit, and a loader may read it as part of the model (nothing was deleted, and huggingface_hub's "
+                "cache listing does not count it: delete it there when you no longer need it)")
+
+    only_the_commit()                                       # first: such a path may be where a pinned file belongs
+    ver = Ledger(ledger, keep=fetch)                        # a check writes nothing, not even the ledger
+    order = sorted(files.items(), key=lambda kv: (kv[0] == "config.json", kv[1][0]))   # small first, config.json last
+    todo = [(p, size, sha) for p, (size, sha) in order if not ver.ok(snap / Path(*p.split("/")), size, sha)]
+    if todo and not fetch:
+        names = ", ".join(p for p, _, _ in todo[:3]) + (", ..." if len(todo) > 3 else "")
+        which = (f"{len(todo)} of its {len(files)} pinned files "
+                 + ("is missing or not the pinned one" if len(todo) == 1 else "are missing or not the pinned ones"))
+        raise NotAsPinned(f"{which} ({names}) in {snap}",
+                          brief=f"{which} ({names}; {amount(sum(size for _, size, _ in todo))} to download)",
+                          missing_folder=not snap.is_dir())
+    if todo:
+        token = base.hf_token(None)[0]
+        where = f" (HF_ENDPOINT {base.HF})" if base.HF != base.HF_SITE else ""
+        log(f"downloading {len(todo)} of the {len(files)} files of {repo} at its pinned commit {commit[:12]}{where} "
+            f"({amount(sum(size for _, size, _ in todo))}), each checked against its pinned SHA-256")
+    for p, size, sha in todo:
+        dest = snap / Path(*p.split("/"))
+        if dest.is_symlink() or dest.exists():
+            # not the pinned file: no loader may find it there, and the pinned one takes its place (a link is removed,
+            # not what it points at: in a cache huggingface_hub filled, its blob)
+            dest.unlink()
+        url = f"{base.HF}/{repo}/resolve/{commit}/{urllib.parse.quote(p)}"
+        base.fetch(url, dest, size, sha, ver, label=f"{repo}: {p}" if size > 50e6 else None,
+                   auth=token if token and base.token_goes_to(url) else None)
+    only_the_commit()               # and last: hashing and downloading take their time, and the loader comes next
+    ref = folder / "refs" / "main"
+    if fetch and not ref.is_file():                         # a check (without fetch) changes nothing in the cache
+        try:
+            ref.parent.mkdir(parents=True, exist_ok=True)
+            ref.write_text(commit, encoding="utf-8")
+        except OSError:
+            pass                                            # only a help for loads by name: the snapshot is complete
+    return snap, len(todo)
 
 
 def hf_cached(repo: str) -> Optional[Path]:
@@ -569,11 +892,13 @@ def weight_files(files: list[dict]) -> list[tuple[str, int, str]]:
 
 
 def prefetch_weights(repo: str, folder: Path) -> str:
-    """Put the model's big weight files into the Hugging Face cache before its loader runs, where the loader looks
-    first (models--<org>--<name>/snapshots/<commit>/<file>), through a .part file that a re-run continues, checked
-    against the SHA-256 the Hub lists, with the speed and the size left on screen every 10 s. (huggingface_hub 1.x
-    starts an interrupted file over from its first byte.) The loader then fetches only the small files. Returns a
-    note, or '' when the Hub could not be asked (the loader downloads everything itself, as before)."""
+    """For a model without a pin (one chosen in settings.json): put its big weight files into the Hugging Face cache
+    before its loader runs, where the loader looks first (models--<org>--<name>/snapshots/<commit>/<file>), through a
+    .part file that a re-run continues, with the speed and the size left on screen every 10 s. (huggingface_hub 1.x
+    starts an interrupted file over from its first byte.) The commit and the SHA-256 each file is checked against come
+    from the same listing of the repository's main branch, so the check proves the transfer, not the files. The loader
+    then fetches only the small files. Returns a note, or '' when the Hub could not be asked (the loader downloads
+    everything itself, as before)."""
     token = base.hf_token(None)[0]
     try:
         commit, files = hf_main_files(repo, token)
@@ -597,8 +922,11 @@ def prefetch_weights(repo: str, folder: Path) -> str:
 
 def ensure_hf_model(label: str, vpy: Path, folder: Path, repo: str, cmd: list[str], size: str,
                     args: argparse.Namespace) -> None:
-    """A model the service downloads into the Hugging Face cache on its first start, fetched now instead: the
-    service's own loader runs once with --download. A marker in the environment folder records that it finished."""
+    """A model the service downloads into the Hugging Face cache on its first start, fetched now instead. A default
+    model comes at the commit OpenAmika pins, every file checked against its pinned size and SHA-256 (pinned_snapshot),
+    then the service's own loader runs once with --download, offline, as the check that it loads that snapshot. A model
+    chosen in settings.json is not pinned: its loader downloads it from the repository's main branch. A marker in the
+    environment folder records that the loader finished."""
     marker = folder / "openamika-model.json"
     try:
         done = json.loads(marker.read_text(encoding="utf-8"))
@@ -607,9 +935,49 @@ def ensure_hf_model(label: str, vpy: Path, folder: Path, repo: str, cmd: list[st
     if Path(repo).expanduser().is_dir():           # settings.json names a model folder on this PC: nothing to fetch
         row("OK ", label, f"{repo} (a folder on this PC)")
         return
+    pins = model_pins()
+    if pinned_repo(repo, pins) is not None:
+        repo = pinned_repo(repo, pins)              # named as its pin names it, however settings.json spells it
+        commit, files, _ = pins[repo]
+        if not args.check:
+            log(f"{repo} ({size}) at its pinned commit {commit[:12]}: checking its files in the Hugging Face cache")
+        try:
+            snap, fetched = pinned_snapshot(repo, folder / "openamika-verified.json", fetch=not args.check, pins=pins)
+        except SetupError as e:
+            text = str(e).rstrip().rstrip(".")
+            if args.check:
+                raise SetupError(f"{repo} ({size}) is not downloaded yet, or not as pinned: {text}. Run this script "
+                                 "without --check, which puts that right (otherwise the first start does)") from e
+            if isinstance(e, NotSetAside):                  # no download failed: what is named has to go first
+                raise SetupError(f"{repo} cannot be used as pinned: {text}, then run this script again") from e
+            if isinstance(e, (base.IntegrityError, base.HTTPStatusError)):     # the same address answers the same again
+                fix = (f"HF_ENDPOINT names a mirror ({base.HF}) that does not serve the pinned files: use another one, "
+                       "or huggingface.co" if base.HF != base.HF_SITE else
+                       "update OpenAmika (git pull) and run this script again")
+                raise SetupError(f"{repo} could not be downloaded as pinned: {text}"
+                                 + ("; that file was not kept" if isinstance(e, base.IntegrityError) else "")
+                                 + f". {fix}") from e
+            raise SetupError(f"{repo} could not be downloaded: {text}. Run this script again: the download continues "
+                             "where it stopped") from e
+        note = (f"{repo} at {commit[:12]} in the Hugging Face cache ({snap.parent.parent}), its {len(files)} files "
+                f"checked against their pinned SHA-256" + (f" ({fetched} downloaded)" if fetched else ""))
+        if args.check or (done.get("model") == repo and done.get("revision") == commit and not fetched):
+            row("OK ", label, note)
+            return
+        # the service's own loader, offline: it loads exactly that snapshot folder (pinned_snapshot there too)
+        env = {**os.environ, "HF_HUB_OFFLINE": "1", "HF_HUB_VERBOSITY": os.environ.get("HF_HUB_VERBOSITY") or "error"}
+        p = subprocess.run([str(vpy), "-X", "utf8", *cmd], cwd=str(ROOT), text=True, encoding="utf-8", errors="replace",
+                           env=env)
+        if p.returncode != 0:
+            raise SetupError(f"{repo} does not load from {snap} (see the lines above): run this script again")
+        marker.write_text(json.dumps({"model": repo, "revision": commit, "snapshot": str(snap),
+                                      "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}), encoding="utf-8")
+        row("OK ", label, note)
+        return
     snap = hf_cached(repo)
     if snap is not None and (done.get("model") == repo or args.check):
-        row("OK ", label, f"{repo} in the Hugging Face cache ({snap.parent.parent})")
+        row("OK ", label, f"{repo} in the Hugging Face cache ({snap.parent.parent}; not pinned: a model chosen in "
+                          "settings.json)")
         return
     if args.check:
         raise SetupError(f"{repo} ({size}) is not downloaded yet: run this script without --check (otherwise the first "
@@ -636,7 +1004,7 @@ def ensure_hf_model(label: str, vpy: Path, folder: Path, repo: str, cmd: list[st
     marker.write_text(json.dumps({"model": repo, "snapshot": str(snap), "at": time.strftime("%Y-%m-%dT%H:%M:%S%z")}),
                       encoding="utf-8")
     row("OK ", label, f"{repo} in the Hugging Face cache ({snap.parent.parent}, downloaded"
-                      + (f"; {weights}" if weights else "") + ")")
+                      + (f"; {weights}" if weights else "") + "; not pinned: a model chosen in settings.json)")
 
 
 # ---- settings.json and brain/.env ---------------------------------------------------------------------------------
@@ -709,7 +1077,7 @@ def ensure_settings(device: str, vision_on: bool, args: argparse.Namespace) -> N
             raise SetupError("settings.json is not created yet: run this script without --check")
         cfg = settings_from_example(device, vision_on)
         path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        row("OK ", "settings.json", f"created from settings.example.json (interpreters in envs\\, speech on "
+        row("OK ", "settings.json", f"created from settings.example.json (interpreters in {rel(ENVS)}, speech on "
                                     f"{cfg['speech_device']}, vision {'on' if vision_on else 'off'})")
         return
     try:
@@ -736,7 +1104,12 @@ def ensure_settings(device: str, vision_on: bool, args: argparse.Namespace) -> N
         if key == "vision.python" and not vision_on and not made.is_file():
             raise SetupError("settings.json turns her eyes on (\"vision\": {\"enabled\": true}), but they are not "
                              "installed: run this script with --vision on, or set \"enabled\": false there")
-        inside = given.resolve().is_relative_to(ENVS.resolve())
+        # under envs\, written through a junction or an 8.3 short name too; on Linux a venv's bin/python is a link
+        # out of envs/, so only the folders it is in are resolved (a link to her folder, or an envs/ that is a link)
+        if IS_WIN:
+            inside = given.resolve().is_relative_to(ENVS.resolve())
+        else:
+            inside = Path(os.path.realpath(given.parent), given.name).is_relative_to(ENVS.resolve())
         if inside and not made.is_file():
             waiting.append(f"{value} (see the {row_name} row)")   # not made yet: that environment's row says why
         else:
@@ -764,6 +1137,8 @@ def ensure_env_file(args: argparse.Namespace) -> None:
             row("-- ", "brain/.env", "not created yet (this script copies .env.example there; the wizard writes your key)")
             return
         shutil.copyfile(ROOT / ".env.example", path)
+        if not IS_WIN:
+            os.chmod(path, 0o600)       # her keys go there: only her user may read it, whatever the umask
         created = True
     key = ""
     for line in path.read_text(encoding="utf-8-sig", errors="replace").splitlines():
@@ -773,8 +1148,9 @@ def ensure_env_file(args: argparse.Namespace) -> None:
     if key and not key.startswith("sk-or-v1-your"):
         row("OK ", "brain/.env", f"{made}OpenRouter key set (...{key[-4:]})")
     else:
+        written = "brain\\.env" if IS_WIN else "brain/.env"          # as this system writes the path
         row("-- ", "brain/.env", f"{made}no OpenRouter key yet: the first-run wizard on the Use page takes it (or put it "
-                                 "after OPENROUTER_API_KEY= in brain\\.env); fully local with Ollama needs none")
+                                 f"after OPENROUTER_API_KEY= in {written}); fully local with Ollama needs none")
 
 
 # ---- main -------------------------------------------------------------------------------------------------------
@@ -825,7 +1201,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                 base_py, v = base.find_base_python(args.python)
                 row("OK ", "Python", f"{'.'.join(map(str, v))} ({' '.join(base_py)})")
             except SetupError as e:
-                row("!! ", "Python", str(e) if args.python else PYTHON_NEEDED)
+                row("!! ", "Python", PYTHON_NEEDED if IS_WIN and not args.python else str(e))
                 steps.failed.append("Python")
         gpu = None if args.cpu else gpu_info()
         device = "mac" if IS_MAC and not args.cpu else ("cuda" if gpu else "cpu")
@@ -848,7 +1224,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         embed = steps.run("memory (embedder)", ensure_env, "memory", base_py, device, args, needs=needs)
         steps.run("memory model", ensure_hf_model, "memory model", embed, ENVS / "embed", emb_model,
                   ["brain/embed_server.py", "--download", "--model", emb_model],
-                  "~2.3 GB" if emb_model == EMBED_MODEL_DEFAULT else "size depends on the model", args,
+                  "~2.3 GB" if repo_key(emb_model) == repo_key(EMBED_MODEL_DEFAULT) else "size depends on the model",
+                  args,
                   needs=("memory (embedder)",))
         if vision_on:
             eyes = steps.run("vision (her eyes)", ensure_env, "vision", base_py, device, args, needs=needs)
@@ -875,11 +1252,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     bad = rc != 0 or any(m.strip() == "!!" for m, _, _ in ROWS)
     print("=" * 78)
     brain_py = rel(env_python(ENVS / "brain"))
+    setup = "./scripts/setup_linux.sh" if IS_LINUX else "this script"
     for note in notes:
         print(note)
     if bad:
-        print("Fix the !! lines above and run this script again (finished steps are skipped)." if not args.check else
-              "Not ready: run this script without --check to install what is missing.")
+        print(f"Fix the !! lines above and run {setup} again (finished steps are skipped)." if not args.check else
+              f"Not ready: run {setup} without --check to install what is missing.")
         if cd:
             print(f"  (from her folder: {cd})")
     elif args.check:
@@ -887,7 +1265,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     else:
         voice = f"{brain_py} {os.path.join('scripts', 'setup_tts.py')}"
         # PowerShell runs nothing from the current folder without .\ (cmd accepts it as well)
-        start = ".\\Start_OpenAmika.bat" if IS_WIN else f"{brain_py} launch.py"
+        start = ".\\Start_OpenAmika.bat" if IS_WIN else "./start_openamika.sh" if IS_LINUX else f"{brain_py} launch.py"
         pad = max(len(voice), len(start), len(cd)) + 3
         print("Done. Next:")
         if cd:

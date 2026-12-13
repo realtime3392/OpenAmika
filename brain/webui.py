@@ -4,7 +4,6 @@ OpenAmika：模板占位符布局（静态前缀在 {daily_context} 之前）、
 逐轮语言行、共享输出契约 po_contract（深层/表层解析与发声端同一套规则）。
 """
 from flask import Flask, render_template, request, jsonify, Response
-from flask_cors import CORS
 from flask_socketio import SocketIO
 import requests as http_requests
 import contextlib
@@ -49,9 +48,19 @@ APP_NAME = "OpenAmika"
 
 load_dotenv(Path(__file__).with_name(".env"))
 
+# Only OpenAmika's own programs on this PC talk to the brain (the speech gateway and the messengers service over
+# Socket.IO, the gateway and the launcher over HTTP), and none of them is a web page. So nothing a browser gets back
+# carries a CORS header (cors_credentials=False drops the one Socket.IO adds to every answer), Socket.IO refuses every
+# Origin and is offered over WebSocket only (both its clients connect with transports=["websocket"]; HTTP long-polling
+# and its JSONP form are not served), and LocalOnly answers only requests from this PC, addressed to localhost /
+# 127.0.0.1 / [::1], that carry no Origin header and no header a browser adds (f_local). It wraps the Socket.IO
+# middleware, so /socket.io is covered as well as every route.
+from f_local import LocalOnly, refuse_any_origin
+
 app = Flask(__name__)
-CORS(app)
-socketio = SocketIO(app, cors_allowed_origins="*", async_mode="threading")
+socketio = SocketIO(app, cors_allowed_origins=refuse_any_origin, cors_credentials=False, async_mode="threading",
+                    transports=["websocket"])
+app.wsgi_app = LocalOnly(app.wsgi_app)
 
 XAI_KEY = os.getenv("XAI_API_KEY")
 XAI_BASE = "https://api.x.ai/v1/chat/completions"
@@ -315,39 +324,10 @@ INTERRUPT_MARKER = "&"
 #   "grok-4.3-fast"            ← 表层主选（4.3 non-reasoning，near-instant）
 #   "groq-gpt-oss-120b"        ← 旧表层（GPT-OSS 120B，备用回退）
 DEFAULT_SURFACE_MODEL = "grok-4.3-fast"
-# 控制台「Surface LLM」下拉可运行时切换的表层模型（改全局 DEFAULT_SURFACE_MODEL，正常对话轮即时生效）
-SURFACE_MODEL_KEYS = [
-    # cloud
-    "groq-qwen3.6-27b", "groq-qwen3-32b", "groq-gpt-oss-120b", "grok-4.3-fast",
-    "cerebras-glm-4.7", "cerebras-gemma-4-31b", "cerebras-gpt-oss-120b",
-    # local (ollama, RTX5090; >=14B only)
-    "local-qwen2.5-14b-ablit", "local-qwen2.5-32b-ablit",
-    "local-qwen3-30b-a3b-ablit", "local-qwen3-32b-ablit",
-    "local-qwen3.5-35b-a3b", "local-qwen3.5-35b-ablit",
-    "local-qwen3.6-27b", "local-qwen3.6-35b-a3b", "local-glm-4.7-flash-ablit",
-]
 DEFAULT_DEEP_MODEL = "claude-5-sonnet"
 # 思考层：慢但强推理，流式吐字，吃 Anthropic static-prefix 缓存
 DEFAULT_THINKING_MODEL = "claude-5-sonnet-thinking"
-# 控制台「Deep LLM」/「Thinking LLM」/「Consolidation LLM」下拉可运行时切换（改下面全局，下一轮即时生效）。
-# 深层/思考层是「质量层」，主选云端强模型（Claude 5/4.6 + Grok 4.3 各推理档 + Gemini）。
-# OURS 7/17：末尾补上本地 qwen3.6（ollama, RTX5090, 零 API 费）——记忆整理层实测追平 Sonnet；
-# 深层/思考层（她的实时台词/推理）用本地是质量降级，仅作为选项开放，operator 自行取舍。
-# claude-5-sonnet-thinking 只进思考层下拉——实时深层要显式关思考（否则首字 4s+）。
-DEEP_MODEL_KEYS = [
-    "claude-5-sonnet", "claude-4.6-sonnet",
-    "grok-4.3-fast", "grok-4.3-low", "grok-4.3-medium", "grok-4.3-high",
-    "gemini-3-flash",
-    # OURS 7/17: 只列与 SLM 同一模型（abliterated 27b，常驻显存）——整理层实测追平 Sonnet、
-    # 零 API 费、选它不触发加载/卸载。35b-a3b 是另一个 24GB 模型会挤显存、故不进质量层下拉。
-    "local-qwen3.6-27b",
-]
-THINKING_MODEL_KEYS = [
-    "claude-5-sonnet-thinking", "claude-5-sonnet", "claude-4.6-sonnet",
-    "grok-4.3-fast", "grok-4.3-low", "grok-4.3-medium", "grok-4.3-high",
-    "gemini-3-flash",
-    "local-qwen3.6-27b",   # OURS 7/17: 同 SLM 的 abliterated 27b（不额外加载）
-]
+# f_roles sets these three at start from config/llm_roles.json, the model choices made on the Setup page.
 
 
 def _user_for_llm(user_field: str) -> str:
@@ -435,43 +415,6 @@ def _render_user_line(user_field: str, user_name: str = None) -> str:
 MEMORY_DIR = Path("memories")
 MEMORY_FILE = MEMORY_DIR / "conversations.json"
 CONSOLIDATED_FILE = MEMORY_DIR / "consolidated.json"
-# 三层 LLM 选择持久化：控制台切了 Surface/Deep/Thinking 后写盘，Hane 重启读回，
-# 让「上次用的模型」跨重启保留（否则每次回落到硬编码默认）。每角色各自一份（各自 memories/）。
-MODEL_PREFS_FILE = MEMORY_DIR / "model_prefs.json"
-
-
-def _load_model_prefs():
-    """开机读回上次用的三层模型。只在持久值仍在 AVAILABLE_MODELS 里时才覆盖默认，避免脏值。"""
-    global DEFAULT_SURFACE_MODEL, DEFAULT_DEEP_MODEL, DEFAULT_THINKING_MODEL
-    try:
-        d = json.loads(MODEL_PREFS_FILE.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return
-    except Exception as e:
-        print(f"[Hane] could not read the model preferences: {e}")
-        return
-    if d.get("surface") in AVAILABLE_MODELS:
-        DEFAULT_SURFACE_MODEL = d["surface"]
-    if d.get("deep") in AVAILABLE_MODELS:
-        DEFAULT_DEEP_MODEL = d["deep"]
-    if d.get("thinking") in AVAILABLE_MODELS:
-        DEFAULT_THINKING_MODEL = d["thinking"]
-    print(f"[Hane] model preferences loaded: surface={DEFAULT_SURFACE_MODEL} deep={DEFAULT_DEEP_MODEL} reflection={DEFAULT_THINKING_MODEL}")
-
-
-def _save_model_prefs():
-    """三层模型选择写盘（每次经 /api/*_model 切换后调用）。"""
-    try:
-        MEMORY_DIR.mkdir(parents=True, exist_ok=True)
-        MODEL_PREFS_FILE.write_text(json.dumps(
-            {"surface": DEFAULT_SURFACE_MODEL, "deep": DEFAULT_DEEP_MODEL,
-             "thinking": DEFAULT_THINKING_MODEL}, ensure_ascii=False, indent=2),
-            encoding="utf-8")
-    except Exception as e:
-        print(f"[Hane] could not save the model preferences: {e}")
-
-
-_load_model_prefs()   # 开机即读回上次选择（AVAILABLE_MODELS/默认都已在上面定义好）
 
 # Build F: external chat/vision integrations are excluded.
 CONVERSATION_HISTORY: list = []
@@ -2708,110 +2651,10 @@ def get_models():
     return jsonify({"models": models})
 
 
-@app.route("/api/surface_model", methods=["GET", "POST"])
-def api_surface_model():
-    """表层（快通道）模型运行时切换。GET 读当前+可选项；POST {model} 切换（正常对话轮即时生效）。"""
-    global DEFAULT_SURFACE_MODEL
-    if request.method == "POST":
-        data = request.get_json(silent=True) or {}
-        m = (data.get("model") or "").strip()
-        if m not in AVAILABLE_MODELS:
-            return jsonify({"ok": False, "error": f"未知模型: {m}"}), 400
-        DEFAULT_SURFACE_MODEL = m
-        _save_model_prefs()
-    options = [{"key": k, "name": AVAILABLE_MODELS[k].get("name", k),
-                "description": AVAILABLE_MODELS[k].get("description", "")}
-               for k in SURFACE_MODEL_KEYS if k in AVAILABLE_MODELS]
-    return jsonify({"ok": True, "current": DEFAULT_SURFACE_MODEL, "options": options})
-
-
-@app.route("/api/deep_model", methods=["GET", "POST"])
-def api_deep_model():
-    """深层（写台词的质量层）模型运行时切换。GET 读当前+可选项；POST {model} 切换（下一轮即时生效）。"""
-    global DEFAULT_DEEP_MODEL
-    if request.method == "POST":
-        data = request.get_json(silent=True) or {}
-        m = (data.get("model") or "").strip()
-        if m not in AVAILABLE_MODELS:
-            return jsonify({"ok": False, "error": f"未知模型: {m}"}), 400
-        DEFAULT_DEEP_MODEL = m
-        _save_model_prefs()
-    options = [{"key": k, "name": AVAILABLE_MODELS[k].get("name", k),
-                "description": AVAILABLE_MODELS[k].get("description", "")}
-               for k in DEEP_MODEL_KEYS if k in AVAILABLE_MODELS]
-    return jsonify({"ok": True, "current": DEFAULT_DEEP_MODEL, "options": options})
-
-
-@app.route("/api/thinking_model", methods=["GET", "POST"])
-def api_thinking_model():
-    """思考层（反思/指导层）模型运行时切换。GET 读当前+可选项；POST {model} 切换（下次思考即时生效）。"""
-    global DEFAULT_THINKING_MODEL
-    if request.method == "POST":
-        data = request.get_json(silent=True) or {}
-        m = (data.get("model") or "").strip()
-        if m not in AVAILABLE_MODELS:
-            return jsonify({"ok": False, "error": f"未知模型: {m}"}), 400
-        DEFAULT_THINKING_MODEL = m
-        _save_model_prefs()
-    options = [{"key": k, "name": AVAILABLE_MODELS[k].get("name", k),
-                "description": AVAILABLE_MODELS[k].get("description", "")}
-               for k in THINKING_MODEL_KEYS if k in AVAILABLE_MODELS]
-    return jsonify({"ok": True, "current": DEFAULT_THINKING_MODEL, "options": options})
-
-
-@app.route("/api/reload", methods=["POST"])
-def reload():
-    """重新加载模板（编辑 txt 后刷新用），并重跑模板自检（R2）。"""
-    try:
-        reload_template()
-        reload_surface_template()
-        reload_thinking_template()
-        check = run_template_check()
-        return jsonify({"ok": True, "deep_length": len(_template_cache),
-                        "surface_length": len(_surface_template_cache),
-                        "thinking_length": len(_thinking_template_cache),
-                        "template_check": check})
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
-@app.route("/api/template", methods=["GET"])
-def get_template():
-    """预览当前系统提示词（调试用）"""
-    try:
-        parts = build_messages("（测试消息）")
-        return jsonify({
-            "file": TEMPLATE_FILE,
-            "template_length": len(load_template()),
-            "system_length": len(parts["system"]),
-            "user_content_length": len(parts["user_content"]),
-        })
-    except Exception as e:
-        return jsonify({"error": str(e)}), 500
-
-
-@app.route("/api/relationship_stage", methods=["GET"])
-def get_relationship_stage():
-    scenes = _load_scenes()
-    stages = scenes["deep"]["static"].get("relationship_stages", [])
-    return jsonify({
-        "current": _RELATIONSHIP_STAGE,
-        "stages": [{"index": i, "name": s["name"]} for i, s in enumerate(stages)],
-    })
-
-
-@app.route("/api/relationship_stage", methods=["POST"])
-def set_relationship_stage():
-    global _RELATIONSHIP_STAGE
-    data = request.get_json(force=True)
-    idx = data.get("stage", 0)
-    scenes = _load_scenes()
-    stages = scenes["deep"]["static"].get("relationship_stages", [])
-    if not (0 <= idx < len(stages)):
-        return jsonify({"error": f"阶段索引 {idx} 超出范围 0-{len(stages)-1}"}), 400
-    _RELATIONSHIP_STAGE = idx
-    print(f"[Hane] relationship stage → {stages[idx]['name']}")
-    return jsonify({"current": _RELATIONSHIP_STAGE, "name": stages[idx]["name"]})
+# The debug routes of the old console (per-layer model switches, template reload and preview, the relationship
+# stage, a manual reflection) are gone: nothing of OpenAmika called them, and they acted on a bare POST. The Setup
+# page picks the models (/api/build_f/models), the stage stays _RELATIONSHIP_STAGE (f_persona edits its text), and
+# a template saved from the persona page is reloaded there (f_persona).
 
 
 @app.route("/api/clear_memory", methods=["POST"])
@@ -2828,20 +2671,6 @@ def clear_memory():
     _init_current_cp()
     print("[Hane] memory wiped")
     return jsonify({"status": "ok"})
-
-
-@app.route("/api/think", methods=["POST"])
-def api_think():
-    """手动跑一次思考层（调试用）。可选 body: {deep_request: "..."}"""
-    data = request.get_json(silent=True) or {}
-    deep_request = (data.get("deep_request") or "").strip()
-    try:
-        entry = run_thinking_once(deep_request)
-        return jsonify({"status": "ok", "entry": entry})
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        return jsonify({"status": "error", "error": str(e)}), 500
 
 
 # ─── WebSocket 推测执行系统 ──────────────────────────────────

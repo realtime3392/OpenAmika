@@ -3,6 +3,7 @@ import re
 import time
 import asyncio
 import logging
+import mimetypes
 import warnings
 from io import BytesIO
 from enum import Enum
@@ -25,8 +26,6 @@ import torchaudio
 import socketio
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException, WebSocket, WebSocketDisconnect, Request
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, RedirectResponse
-from fastapi.staticfiles import StaticFiles
-from fastapi.middleware.cors import CORSMiddleware
 from typing_extensions import Annotated
 
 from model import SenseVoiceSmall
@@ -39,7 +38,9 @@ from tts_sfx import parse_sfx_delta, resolve_sfx, list_files as sfx_list_files
 from tts_pause import pause_after
 from tts_text import voice_text
 import voice_adapter
-from avatar_cache import asset_response, model_response, versioned_reference
+from avatar_cache import (AVATAR_MEDIA_TYPES, DROPPED_FILE_HEADERS, SFX_MEDIA_TYPES, FolderFiles, TypedFiles,
+                          asset_response, model_response, plain_relative_path, versioned_reference)
+from local_guard import LocalGuard
 import pet_window
 
 from silero_vad import load_silero_vad
@@ -192,40 +193,54 @@ regex = r"<\|.*?\|>"
 # brain's /api/build_f/status, so this speech layer never proxies the Build F control's brain.
 APP_NAME = "OpenAmika"
 
+# No /docs, /redoc or /openapi.json: those pages load their scripts from a CDN into this server's own origin, where a
+# page passes every same-origin check. Nothing uses them; speech/README.md describes the API.
 app = FastAPI(
     title=f"{APP_NAME} Chat and Speech",
     description="OpenAmika's speech gateway: speech recognition (SenseVoiceSmall), her web pages, and the link to her "
                 "brain and her voice",
     version="1.0.0",
+    docs_url=None, redoc_url=None, openapi_url=None,
 )
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# Only this PC's own pages, the owner's devices over Tailscale Serve or a reverse proxy of the owner's, and programs
+# (no Origin) may use the gateway: a page from another site, or a site that points a name of its own at 127.0.0.1,
+# gets nothing (local_guard.py). No CORS headers: every page is served from here and calls back with relative URLs.
+app.add_middleware(LocalGuard)
 
 STATIC_DIR = Path(__file__).parent / "static"
 STATIC_DIR.mkdir(exist_ok=True)
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+# Only the sound packs' .wav files, as audio: anything else dropped into speech/static answers 404 (avatar_cache.py)
+app.mount("/static", TypedFiles(directory=str(STATIC_DIR), media_types=SFX_MEDIA_TYPES), name="static")
 
 # OpenAmika three-page UI (ui/) + user-supplied Live2D models (avatar/models/).
 UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 if UI_DIR.is_dir():
-    app.mount("/ui", StaticFiles(directory=str(UI_DIR)), name="ui")
+    # ui/fonts/*.woff2: Python 3.11 and Windows know no type for .woff2; without this the fonts go out as octet-stream
+    mimetypes.add_type("font/woff2", ".woff2")
+    # FolderFiles: a name Windows cannot hold answers 404, not 500 (avatar_cache.py)
+    app.mount("/ui", FolderFiles(directory=str(UI_DIR)), name="ui")
 
 
 @app.middleware("http")
 async def _revalidate_page_assets(request: Request, call_next):
     """The pages' scripts and styles must always be revalidated: without a Cache-Control header browsers apply
-    heuristic caching and keep serving yesterday's ui/*.js after an update (a reload is cheap, everything is local)."""
+    heuristic caching and keep serving yesterday's ui/*.js after an update (a reload is cheap, everything is local).
+    The font files are the exception: a page asks for all of them on every view, and over a slow link (a phone on the
+    tailnet) asking again draws her text in another font first. They are kept for a year, never asked for again; the
+    rule that makes this safe: a font file that changes gets a new file name (ui/fonts/*/<family>.css names it), and
+    those stylesheets are revalidated like every other."""
     response = await call_next(request)
-    if request.url.path.startswith(("/ui/", "/static/")) and "cache-control" not in response.headers:
+    path = request.url.path
+    if path.startswith("/ui/fonts/") and path.endswith(".woff2") and response.status_code in (200, 304):
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    elif path.startswith(("/ui/", "/static/")) and "cache-control" not in response.headers:
         response.headers["Cache-Control"] = "no-cache"
     if request.url.path.startswith("/api/avatar/") and "cache-control" not in response.headers:
         response.headers["Cache-Control"] = "private, no-cache"
+    if request.url.path.startswith(("/avatar_models/", "/static/")):
+        # files people drop in (a Live2D model from anywhere, a sound pack) are data for the pages, never a page
+        response.headers.update(DROPPED_FILE_HEADERS)
     return response
 AVATAR_MODELS_DIR = Path(__file__).resolve().parent.parent / "avatar" / "models"
 
@@ -330,6 +345,9 @@ async def asr(
     lang: Annotated[Language, Form(description="language (auto detects it)")] = "auto",
     use_itn: Annotated[bool, Form(description="inverse text normalization: numbers and punctuation as written")] = True,
 ):
+    """For programs on this PC (curl sends no Origin) and the gateway's own pages. LocalGuard refuses a page from
+    another site, and an upload over 64 MB (413), before the upload is read: FastAPI reads the whole form before
+    this function runs."""
     if not files:
         raise HTTPException(status_code=400, detail="No audio file was sent.")
 
@@ -934,8 +952,9 @@ async def build_f_select_models(request: Request):
                                   ("ok", "selections", "options", "presets", "benchmark", "transport", "ollama", "selection_fallback"))
 
 
-# everything the Tools page renders: jobs/relay_queue (agent delegations), clerk_role, "config" (the raw
-# tools.json, env/cwd included, so a save from the page never strips what the cards do not show) and
+# everything the Tools page renders: jobs/relay_queue (agent delegations), clerk_role, "config" (tools.json, env/cwd
+# included, so a save from the page never strips what the cards do not show; the brain sends each value that is or
+# may be a key as __OPENAMIKA_KEEP_SECRET__ and keeps the saved one when a save sends that back: docs/TOOLS.md) and
 # "iot_disclaimer" (the IoT safety statement's version and acceptance)
 _TOOLS_FIELDS = ("ok", "enabled", "clerk_role", "limits", "servers", "pending", "jobs", "relay_queue", "log", "config", "dialogue",
                  "iot_disclaimer")
@@ -994,6 +1013,18 @@ def _iot_accept_gate(payload):
             "“I have read and accept this” first."))
 
 
+def _tools_this_pc_only(request):
+    """Helpers are programs this PC runs (tools.json names each one's command, arguments and folder). Saving the
+    Tools page's settings, Test (the brain starts the server to list its tools) and Start answer a page on this PC
+    only (pet_window.is_local, as the desktop pet's buttons do): a helper is set up, tested and started from this PC.
+    A phone or another device on the Tailscale address can do everything else her pages offer, accepting the
+    smart-home safety statement and approving a helper's request among it, and either of those can start a helper
+    that is already set up and switched on here."""
+    client = getattr(request, "client", None)
+    if not pet_window.is_local(getattr(client, "host", None), request.headers):
+        raise HTTPException(status_code=403, detail="Helpers can be set up and started only on the PC OpenAmika runs on.")
+
+
 @app.get("/api/build_f/tools")
 async def build_f_tools_status():
     try:
@@ -1015,12 +1046,14 @@ async def build_f_tools_status():
 async def build_f_tools_config(request: Request):
     """Save the Tools page's settings (the whole tools.json). A config that switches a smart-home server on is refused
     (409, iot_disclaimer_required) until the current IoT safety statement has been accepted."""
+    _tools_this_pc_only(request)
     return await _build_f_control(request, "/api/build_f/tools/config", "tools-config", _TOOLS_FIELDS, max_body=65536,
                                   precheck=_iot_config_gate)
 
 
 @app.post("/api/build_f/tools/test")
 async def build_f_tools_test(request: Request):
+    _tools_this_pc_only(request)
     return await _build_f_control(request, "/api/build_f/tools/test", "tools-test", ("ok", "server", "kind", "tools", "health"),
                                   precheck=_iot_server_gate)
 
@@ -1033,6 +1066,7 @@ async def build_f_tools_approve(request: Request):
 @app.post("/api/build_f/tools/start")
 async def build_f_tools_start(request: Request):
     """Start an agent's own process (config autostart) from the Tools page ({server})."""
+    _tools_this_pc_only(request)
     return await _build_f_control(request, "/api/build_f/tools/start", "tools-start", ("ok", "server", "health", "started"),
                                   precheck=_iot_server_gate)
 
@@ -1686,21 +1720,32 @@ async def voice_map_get():
     }
 
 
+# The voice name is any speaker folder of the voice server (voice_adapter.V1_VOICES only suggests some), sent with
+# every sentence she speaks: a name, not a text.
+VOICE_NAME_MAX = 100
+
+
+# Only the Setup page changes her voice: the same-origin rule of /api/stage (_stage_require_same_origin, below).
 @app.post("/api/voice_map")
 async def voice_map_set(request: Request):
+    _stage_require_same_origin(request, "Voice changes require the OpenAmika page.")
     try:
         payload = await request.json()
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid JSON.") from None
     if not isinstance(payload, dict):
         raise HTTPException(status_code=400, detail="Invalid voice map payload.")
-    voice_adapter.save_state(payload.get("enabled"), payload.get("voice"), payload.get("map"))
+    voice = payload.get("voice")
+    if voice is not None and (not isinstance(voice, str) or len(voice.strip()) > VOICE_NAME_MAX):
+        raise HTTPException(status_code=400, detail=f"voice must be a name of at most {VOICE_NAME_MAX} characters.")
+    voice_adapter.save_state(payload.get("enabled"), voice, payload.get("map"))
     enabled, voice, full = voice_adapter.live_state()
     return {"ok": True, "enabled": enabled, "voice": voice, "map": full}
 
 
 @app.post("/api/voice_map/reset")
-async def voice_map_reset():
+async def voice_map_reset(request: Request):
+    _stage_require_same_origin(request, "Voice changes require the OpenAmika page.")
     voice_adapter.reset_state()
     enabled, voice, full = voice_adapter.live_state()
     return {"ok": True, "enabled": enabled, "voice": voice, "map": full}
@@ -1712,6 +1757,10 @@ async def voice_map_reset():
 # to the motion-file naming convention (casual_happy.motion3.json, casual_happy.2.…).
 
 def _avatar_dir(model_id: str) -> Path:
+    # a name Windows would read as a drive, a stream or a folder on another computer is turned down before any
+    # lookup (avatar_cache.plain_relative_path)
+    if not plain_relative_path(model_id):
+        raise HTTPException(status_code=400, detail="Invalid model id.")
     base = AVATAR_MODELS_DIR.resolve()
     try:
         path = (base / model_id).resolve()
@@ -1828,6 +1877,7 @@ async def avatar_banks_get(model_id: str):
 
 @app.post("/api/avatar/models/{model_id}/banks")
 async def avatar_banks_set(model_id: str, request: Request):
+    _stage_require_same_origin(request, "Avatar changes require the OpenAmika page.")
     d = _avatar_dir(model_id)
     try:
         payload = await request.json()
@@ -1922,19 +1972,24 @@ def _avatar_document(target: Path, d: Path):
 @app.head("/avatar_models/{model_id}/{file_path:path}")
 async def avatar_file(model_id: str, file_path: str, request: Request):
     d = _avatar_dir(model_id)
+    if not plain_relative_path(file_path):           # the same rule as the model id, before any lookup
+        raise HTTPException(status_code=400, detail="Invalid path.")
     try:
         target = (d / file_path).resolve()
     except (OSError, ValueError):
         raise HTTPException(status_code=400, detail="Invalid path.") from None
     if d.resolve() not in target.parents:
         raise HTTPException(status_code=403, detail="Path outside the model folder.")
-    if not target.is_file():
+    # a model from anywhere may hold any file: only what the Live2D runtime loads is served, as that type (an .html or
+    # .svg in the folder would otherwise open as a page of this server)
+    media_type = AVATAR_MEDIA_TYPES.get(target.suffix.lower())
+    if media_type is None or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found.", headers={"Cache-Control": "no-store"})
     if target.name.endswith(".model3.json"):
         doc = await asyncio.to_thread(_avatar_document, target, d)
         if doc is not None:
             return model_response(doc, request)
-    return await asset_response(target, request)
+    return await asset_response(target, request, media_type)
 
 
 # ---------------------- stage scene: background photo + blur ---------------------- #
@@ -1949,16 +2004,19 @@ STAGE_IMAGE_TYPES = {
 STAGE_MAX_BYTES = 25 * 1024 * 1024
 
 
-def _stage_require_same_origin(request: Request):
+def _stage_require_same_origin(request: Request, detail="Stage changes require the OpenAmika page."):
     expected_origin = f"{request.url.scheme}://{request.url.netloc}"
     if request.headers.get("origin") != expected_origin:
-        raise HTTPException(status_code=403, detail="Stage changes require the OpenAmika page.")
+        raise HTTPException(status_code=403, detail=detail)
 
 
 def _stage_bg_path() -> Optional[Path]:
+    """The stage photo: avatar/stage/background.<ext> for an image type the upload takes (STAGE_IMAGE_TYPES). Any other
+    background.* (one put there by hand, a page or a drawing among them) is not the photo: never named, never served."""
     if not STAGE_DIR.is_dir():
         return None
-    hits = sorted(p for p in STAGE_DIR.glob("background.*") if p.suffix != ".tmp")
+    kinds = set(STAGE_IMAGE_TYPES.values())
+    hits = sorted(p for p in STAGE_DIR.glob("background.*") if p.suffix.lower() in kinds and p.is_file())
     return hits[0] if hits else None
 
 
@@ -1991,10 +2049,13 @@ async def stage_get():
 
 @app.get("/api/stage/background")
 async def stage_background():
+    """The photo, as the image type its name says (STAGE_IMAGE_TYPES) and with the headers of a file people drop in
+    (DROPPED_FILE_HEADERS): the browser keeps to that type, and the file opened on its own runs nothing."""
     bg = _stage_bg_path()
     if not bg:
         raise HTTPException(status_code=404, detail="No stage background set.")
-    return FileResponse(bg, headers={"Cache-Control": "no-cache"})
+    media_type = next(kind for kind, ext in STAGE_IMAGE_TYPES.items() if ext == bg.suffix.lower())
+    return FileResponse(bg, media_type=media_type, headers={"Cache-Control": "no-cache", **DROPPED_FILE_HEADERS})
 
 
 @app.post("/api/stage")
@@ -2251,7 +2312,12 @@ async def ws_camera(ws: WebSocket):
 
 @app.websocket("/ws/vlm_feed")
 async def ws_vlm_feed(ws: WebSocket):
-    """VLM subscribers: receive camera frames + prompt_update messages (TravelProp contract)."""
+    """VLM subscribers: receive camera frames + prompt_update messages (TravelProp contract). They carry the camera's
+    pictures and every sentence she speaks, and the one subscriber is the vision service on this PC: the socket opens
+    only for a caller on this PC itself (pet_window.is_local), never over Tailscale, a tunnel or another name."""
+    if not pet_window.is_local(getattr(ws.client, "host", None), ws.headers):
+        await ws.close(code=1008)                        # before accept: the handshake is refused (HTTP 403)
+        return
     await ws.accept()
     _ensure_vision_poller()
     q: asyncio.Queue = asyncio.Queue(maxsize=3)
@@ -4758,9 +4824,10 @@ async def ws_dialog(ws: WebSocket):
 
 
 # ── her desktop pet window, from the Use page ("Desktop pet", "Bring her back here") ─────────────────────────────
-# pet_window.py does the work: the window's process, its two Windows events, the one small install. The window opens
-# on the desktop of the PC that runs OpenAmika, so these routes answer that PC only (pet_window.is_local): a phone on
-# the Tailscale address, a tunnel, or a web page that points a name of its own at 127.0.0.1 gets no button and a 403.
+# pet_window.py does the work: the window's process, its two Windows events (Linux: sockets), its install. The window
+# opens on the desktop of the PC that runs OpenAmika, so these routes answer that PC only (pet_window.is_local): a
+# phone on the Tailscale address, a tunnel, or a web page that points a name of its own at 127.0.0.1 gets no button
+# and a 403.
 # What can go wrong for the owner (not installed, the window closed again) answers 200 with {ok: false, code, reason}.
 _pet_busy = False
 _PET_BUSY = {"ok": False, "code": "busy", "reason": "A service control is in progress. Try again in a moment."}
@@ -4803,11 +4870,19 @@ async def pet_state(request: Request):
     """What the Use page's "Desktop pet" button needs. session: who holds her dialog session now ("pet", "page")."""
     client = getattr(request, "client", None)
     local = pet_window.is_local(getattr(client, "host", None), request.headers)
-    if os.name != "nt" or not local:
-        return {"supported": os.name == "nt", "local": local}
-    return {"supported": True, "local": True, "running": pet_window.running(),
-            "installed": await asyncio.to_thread(pet_window.has_pywebview, pet_window.pet_python()),
-            "session": _dialog_owner if _dialog_active else None}
+    supported = pet_window.supported()
+    if not supported or not local:
+        return {"supported": supported, "local": local}
+    state = {"supported": True, "local": True, "running": pet_window.running(),
+             "installed": await asyncio.to_thread(pet_window.has_pywebview, pet_window.pet_python()),
+             "session": _dialog_owner if _dialog_active else None}
+    download_mb = pet_window.download_mb()
+    if download_mb:                              # Linux: the page's install prompt names Qt6 WebEngine's download
+        state["download_mb"] = download_mb
+    job = pet_window.install_state()             # Linux: the install that runs on (installing, install_mb, install_error)
+    if job:
+        state.update(job)
+    return state
 
 
 @app.post("/api/pet/open")
@@ -4873,7 +4948,9 @@ async def pet_close(request: Request):
 
 @app.post("/api/pet/install")
 async def pet_install(request: Request):
-    """The one small install her desktop window needs: pywebview, into the Python that opens the window."""
+    """The install her desktop window needs, into the Python that opens the window: pywebview on Windows, answered
+    when pip is done; pywebview and Qt6 WebEngine on Linux (pet_window.download_mb()), answered at once with
+    {"ok": true, "installing": true} while pip runs on, which GET /api/pet then follows."""
     global _pet_busy
     _pet_guard(request, "install-pet")
     await _pet_json(request)
@@ -4881,6 +4958,8 @@ async def pet_install(request: Request):
         return dict(_PET_BUSY)
     _pet_busy = True
     try:
+        if pet_window.installs_in_background():
+            return await asyncio.to_thread(pet_window.install_start)
         return await asyncio.to_thread(pet_window.install)
     finally:
         _pet_busy = False

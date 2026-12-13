@@ -15,7 +15,8 @@ Amika 是一个 Live2D 二次元少女：她能用语音和文字与你实时聊
 [![GitHub](https://img.shields.io/badge/GitHub-zeekk0%2FOpenAmika-181717?logo=github)](https://github.com/zeekk0/OpenAmika)
 [![Release](https://img.shields.io/github/v/release/zeekk0/OpenAmika?logo=github&color=d8b4e2)](https://github.com/zeekk0/OpenAmika/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-43b581)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20(Linux%20untested)-0078D6?logo=windows&logoColor=white)](#准备工作)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D6)](README.md#linux-ubuntu-and-arch)
+[![linux-check](https://github.com/zeekk0/OpenAmika/actions/workflows/linux-check.yml/badge.svg?branch=main)](https://github.com/zeekk0/OpenAmika/actions/workflows/linux-check.yml)
 [![Python 3.11 | 3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/release/python-3119/)
 
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-MekaHime%2FMekaHime__Amika-ffcc4d)](https://huggingface.co/MekaHime/MekaHime_Amika)
@@ -174,6 +175,8 @@ powershell -ExecutionPolicy Bypass -File scripts\update_once.ps1
 4. **STEP 4 — 在新文件夹里运行安装**：在新文件夹里做安装的 STEP 4 和 STEP 5。第二次会快一些。
 5. **STEP 5 — 从新文件夹启动她。** 她可能会再问一次你的名字和城市，但她的记忆都在。确认她还记得你之后，再删除旧文件夹。
 
+**更新后有什么不同。** 她的页面在这台电脑上通过 `localhost` 和 `127.0.0.1` 打开，在 Tailscale 上通过 https 的 Tailscale Serve 打开（`Tailscale_Serve_OpenAmika.bat` 就是这样设置的；用 `tailscale serve --http` 建立的映射不会得到响应）。通过你自己的反向代理或其他名字打开，需要把那个名字写进 `OPENAMIKA_ALLOWED_HOSTS`（写法见 [speech/README.md](speech/README.md)）。向她的 Discord / Telegram 服务（端口 5215）发送 POST 的自写脚本，要带上请求头 `X-Build-F-Action: messengers` 和 JSON 请求体，否则会得到 `403` 或 `415`（见 [docs/MESSENGERS.md](docs/MESSENGERS.md)）。Tools 页面把帮手的密钥显示为 `__OPENAMIKA_KEEP_SECRET__`（保存时密钥保持不变），诊断 zip 里不含她听到的话和她说的话。
+
 > 💖 如果 Amika 让你的一天变得更美好，就在 [GitHub](https://github.com/zeekk0/OpenAmika) 上给我们点个 ⭐ 吧——这能帮更多人找到她！· 支持本项目：https://www.mekahime.com/donate
 
 ## 准备工作
@@ -187,7 +190,7 @@ powershell -ExecutionPolicy Bypass -File scripts\update_once.ps1
 
 她的耳朵、声音、记忆和眼睛始终运行在你的电脑上。负责思考、写出回复的那部分——语言模型——有两种运行方式：
 
-- **半本地（推荐）**：用你自己的密钥，通过 [OpenRouter](https://openrouter.ai) 运行。绝大多数情况下这都是更好的选择：用的是她经过测试的模型，回复也快，每月只要几美元（每天聊 30 轮约 1.5 美元，100 轮约 5 美元）。
+- **半本地（推荐）**：用你自己的密钥，通过 [OpenRouter](https://openrouter.ai) 运行。绝大多数情况下这都是更好的选择：用的是她经过测试的模型，回复也快，每月只要几美元（每天聊 30 轮约 1.5 美元，100 轮约 5 美元）。发给 OpenRouter 的是你说的话的文字、这一轮需要的记忆和摄像头画面的描述；OpenRouter 的服务商能否保存这些内容或用来训练，由你 OpenRouter 账户的[隐私设置](https://openrouter.ai/settings/privacy)决定。她的每个模型只用一个固定的服务商：如果设置排除了它，在你到 Setup → Brain 换一个模型之前，这个模型的回复都会失败。
 - **完全本地**：用 [Ollama](https://ollama.com) 在你的电脑上运行。请使用 **27B（270 亿参数）及以上** 的模型；想要完整、稳定的体验，请用 **70B 及以上**。小于 27B 的模型质量可能非常差：她会丢掉自己的性格、忘记你说过的话、把回复格式弄乱。本地运行也更慢：她所有的思考都要在这一个模型上排队进行，所以在你打断她之后，或者在她保存记忆、回想对话的时候，一次回复可能要等 5–50 秒。
 
 本地模型除了她的耳朵、记忆和声音占用的约 6 GB 显存（开启眼睛时约 10 GB），还需要自己的一份显存：像 `gemma3:27b` 这样的 27B 模型约 19 GB，像 `qwen3:32b` 这样的 32B 模型约 24 GB，像 `qwen2.5:72b` 这样的 70B 模型约 50 GB。也就是说，一块 32 GB 显卡（RTX 5090）能同时装下 27B 模型和她的全部功能（32B 模型只有关掉她的眼睛才行），24 GB 显卡则装不下。70B 模型只有 72–96 GB 的工作站显卡才能和她放在同一块卡上。其他情况下，请在第二台电脑上运行 Ollama（Setup 页面可以填写它的地址），或者继续使用半本地方式。不管用哪个模型，都请选择支持中文的：她的提示词是用中文写的（比如 `llama3.3:70b` 就不支持中文）。切换方法见[可选功能](#可选功能)。
@@ -226,7 +229,7 @@ envs\brain\Scripts\python.exe scripts\setup_tts.py                   # 她的声
 | `Python 3.11 was not found` | 安装 Python 3.11（勾选 “Add python.exe to PATH”），打开一个新的 PowerShell 窗口，重新运行安装。 |
 | `!! voice MekaHime_Amika  not downloaded: her license was not accepted` | 重新运行 `envs\brain\Scripts\python.exe scripts\setup_tts.py`，并输入 `yes`。 |
 | `!! voice MekaHime_Amika  Hugging Face refused the download (HTTP 401)` | 她的文件还没有公开，或者你的 `HF_TOKEN` 不对。在同一个窗口里设置 [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens) 上的只读令牌（`$env:HF_TOKEN = "hf_..."`），再运行一次同一条命令。 |
-| `download failed after 4 tries` 或 `Check the internet connection` | 再运行一次同一条命令，会从中断处继续。如果你的网络连不上 huggingface.co，先把 `$env:HF_ENDPOINT` 设为一个 Hugging Face 镜像；每个文件照样会被校验。 |
+| `download failed after 4 tries` 或 `Check the internet connection` | 再运行一次同一条命令，会从中断处继续。如果你的网络连不上 huggingface.co，先把 `$env:HF_ENDPOINT` 设为一个 Hugging Face 镜像；每个文件照样会按 OpenAmika 为它固定的 SHA-256 校验（你在 `settings.json` 里自己选的模型例外，它没有被固定）。 |
 | `does not see the GPU (CUDA)` | 更新 NVIDIA 驱动后重新运行安装。没有 NVIDIA 显卡时：`powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1 --cpu`。 |
 | `The filename or extension is too long` | 文件夹路径对 Windows 来说太长了：把 OpenAmika 移到 `C:\OpenAmika` 这样的短路径文件夹，再在那里运行安装。 |
 | `settings.json not found` | 先运行 `powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1`。 |
@@ -242,7 +245,7 @@ envs\brain\Scripts\python.exe scripts\setup_tts.py                   # 她的声
 | 控制台里 brain 那一行（或 Setup 页面的 `brain start`）是红色 | 那一行会写明原因：端口被占用、环境损坏、模型放不下，或者缺少密钥。 |
 | Tools 页面上帮手的卡片是红色的，或者她说联系不上 Hermes 或 nanoMuse | 运行 `envs\brain\Scripts\python.exe launch.py --check`，看 `agent` 和 `hermes key` 那几行；每条信息的含义和解决方法见 [docs/TOOLS.md](docs/TOOLS.md#when-it-does-not-work)。 |
 
-每个组件的日志都在 `logs\` 里。其他问题请先运行 `envs\brain\Scripts\python.exe launch.py --diagnose`：它会在 `logs\` 里生成一个 zip（启动检查、每个日志的末尾、去掉密钥的设置、版本、剩余磁盘和显存），提问时附上它，可以到 [Discord](https://discord.gg/mekahime) 提问，或提交 [issue](https://github.com/zeekk0/OpenAmika/issues)。如果你在用 AI 编程助手，请让它阅读 [README_IF_YOU_ARE_AI_AGENT.md](README_IF_YOU_ARE_AI_AGENT.md)。
+每个组件的日志都在 `logs\` 里。其他问题请先运行 `envs\brain\Scripts\python.exe launch.py --diagnose`：它会在 `logs\` 里生成一个 zip（启动检查、每个日志的末尾、去掉密钥的设置、版本、剩余磁盘和显存），提问时附上它，可以到 [Discord](https://discord.gg/mekahime) 提问，或提交 [issue](https://github.com/zeekk0/OpenAmika/issues)。zip 里不含她听到的话、她说的话和别人发给她的消息，但日志里仍可能有名字、地点、文件夹等个人信息：公开发布前请先看一遍，或者私下发送。如果你在用 AI 编程助手，请让它阅读 [README_IF_YOU_ARE_AI_AGENT.md](README_IF_YOU_ARE_AI_AGENT.md)。
 
 ## 可选功能
 
@@ -250,7 +253,7 @@ envs\brain\Scripts\python.exe scripts\setup_tts.py                   # 她的声
 - **她的帮手**：Hermes Agent 或 nanoMuse 替她跑腿，纸娃娃在舞台上站在她身边（[见下文](#她的帮手hermes-和-nanomuse)）。其他 MCP 服务器也可以在 Tools 页面使用（[docs/TOOLS.md](docs/TOOLS.md)）。
 - **智能家居**：她可以开关的 Zigbee 插座（[IoT/README.md](IoT/README.md)）。在你于 Tools 页面阅读并接受 IoT 安全声明（[docs/IOT_DISCLAIMER.md](docs/IOT_DISCLAIMER.md)）之前，它始终关闭。她运行在大语言模型之上，可能出错：绝对不要连接取暖器、门锁、阀门或任何可能造成危险的设备。
 - **用文字找她**：通过 Discord 或 Telegram（[docs/MESSENGERS.md](docs/MESSENGERS.md)）。
-- **用手机访问**：`Tailscale_Serve_OpenAmika.bat` 可以让你通过 [Tailscale](https://tailscale.com) 在自己的设备上访问她。
+- **用手机访问**：`Tailscale_Serve_OpenAmika.bat` 可以让你通过 [Tailscale](https://tailscale.com) 在自己的设备上访问她（https 的 Tailscale Serve；你自己建立的纯 http 映射不会得到响应；她的端口请保持 Tailscale Funnel 关闭，见 [speech/README.md](speech/README.md)）。在那些设备上不能设置、测试或启动她的帮手（请在这台电脑上操作）；她的页面上的其他功能都可以使用，包括接受智能家居安全声明和批准帮手的请求，这两项都可能启动已在这台电脑上设置好的帮手。
 
 ## 她的帮手：Hermes 和 nanoMuse
 

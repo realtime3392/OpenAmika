@@ -4,6 +4,7 @@ import importlib.util
 import json
 import socket
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -55,6 +56,7 @@ def test_windows_refusal_10013_is_a_reserved_port(monkeypatch):
         def close(self):
             pass
 
+    monkeypatch.setattr(launch, "sys", SimpleNamespace(platform="win32"))
     monkeypatch.setattr(launch.socket, "socket", Refused)
     assert launch.bind_state(53000) == "reserved"
 

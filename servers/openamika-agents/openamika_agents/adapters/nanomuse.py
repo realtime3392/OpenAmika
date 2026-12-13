@@ -27,7 +27,7 @@ from pathlib import Path
 import httpx
 
 from ..jobs import Job, spawn
-from .base import Adapter, first_text, probe
+from .base import Adapter, first_text, probe, shown_url
 
 
 def _read_token() -> str:
@@ -68,15 +68,21 @@ class NanomuseAdapter(Adapter):
             headers["Authorization"] = f"Bearer {self.token}"
         return headers
 
+    def _checked(self, response: httpx.Response, method: str, path: str) -> httpx.Response:
+        """raise_for_status, with the address named by shown_url: httpx's own message carries the full URL, and a
+        job's error text reaches the Tools page and her prompt."""
+        if response.is_error:
+            raise httpx.HTTPStatusError(f"nanoMuse answered {method} {shown_url(self.base)}{path} with HTTP "
+                                        f"{response.status_code}", request=response.request, response=response)
+        return response
+
     def _post(self, path: str, body: dict | None = None) -> dict:
-        response = self.client.post(self.base + path, json=body or {}, headers=self._headers())
-        response.raise_for_status()
+        response = self._checked(self.client.post(self.base + path, json=body or {}, headers=self._headers()), "POST", path)
         doc = response.json() if response.content else {}
         return doc if isinstance(doc, dict) else {"value": doc}
 
     def _get(self, path: str):
-        response = self.client.get(self.base + path, headers=self._headers())
-        response.raise_for_status()
+        response = self._checked(self.client.get(self.base + path, headers=self._headers()), "GET", path)
         return response.json() if response.content else {}
 
     # ── thread ──
@@ -101,7 +107,7 @@ class NanomuseAdapter(Adapter):
     def health(self) -> dict:
         """GET /api/health (no auth) says whether `nanomuse serve` is up and whether it is still starting;
         when it requires a token, a GET /api/threads with ours says whether the token is accepted."""
-        base = {"url": self.base, "version": None}
+        base = {"url": shown_url(self.base), "version": None}       # never the full NANOMUSE_URL (see shown_url)
         reason, got = probe(self.client, f"{self.base}/api/health")
         if reason != "ok":
             hint = " — is `nanomuse serve` running?" if reason in ("unreachable", "timeout") else ""
@@ -127,7 +133,7 @@ class NanomuseAdapter(Adapter):
                     "detail": f"{label} is running but has no working model: its [llm] api_key is empty or unresolved "
                               "(store the key with `nanomuse vault set OPENROUTER_API_KEY` and use "
                               "api_key = \"{{vault:OPENROUTER_API_KEY}}\" in its config.toml; see docs/TOOLS.md)"}
-        return {"ok": True, "reason": "ok", "detail": f"{label} online at {self.base}", **base}
+        return {"ok": True, "reason": "ok", "detail": f"{label} online at {base['url']}", **base}
 
     def _llm_ready(self):
         """nanoMuse's own answer to "can the model slot answer a request?" (GET /api/settings llm_ready): True, False,

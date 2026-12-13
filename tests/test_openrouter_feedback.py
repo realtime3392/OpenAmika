@@ -210,6 +210,9 @@ def test_saving_a_key_answers_with_its_balance_and_applies_it_at_once(tmp_path, 
     import f_persona
     monkeypatch.setattr(f_persona, "BRAIN_DIR", tmp_path)
     (tmp_path / ".env").write_text("OPENROUTER_API_KEY=sk-or-v1-your-key-here\nOTHER=1\n", "utf-8")
+    (tmp_path / ".env.tmp").write_text("left by a save that stopped\n", "utf-8")
+    for left in (".env", ".env.tmp"):
+        (tmp_path / left).chmod(0o644)                         # as a umask leaves them
     monkeypatch.setenv("OPENROUTER_API_KEY", "old")
     key = "sk-or-v1-" + "a" * 64
     request = type("R", (), {})()
@@ -223,6 +226,9 @@ def test_saving_a_key_answers_with_its_balance_and_applies_it_at_once(tmp_path, 
     result = g["app"].routes[("/api/build_f/openrouter_key", "POST")]()
     assert result["ok"] and result["credits"]["empty"] and "no credits" in result["note"] and "prepaid" in result["note"]
     assert f_persona.os.environ["OPENROUTER_API_KEY"] == key and "OPENROUTER_KEY" not in g
-    assert "OPENROUTER_API_KEY=" + key in (tmp_path / ".env").read_text("utf-8")
+    assert (tmp_path / ".env").read_text("utf-8") == f"OPENROUTER_API_KEY={key}\nOTHER=1\n"
+    assert not (tmp_path / ".env.tmp").exists()
+    if f_persona.os.name != "nt":                               # only her user may read her keys (Linux, macOS)
+        assert (tmp_path / ".env").stat().st_mode & 0o777 == 0o600
     status = g["app"].routes[("/api/build_f/openrouter_key", "GET")]()
     assert status["present"] and status["credits"]["empty"] and key not in json.dumps(status)

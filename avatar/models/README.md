@@ -45,6 +45,9 @@ Notes:
   don't want to author banks at all.
 - If the `.model3.json` has no `Motions`/`Expressions` blocks, the server injects sibling
   `*.motion3.json` / `*.exp3.json` files automatically when serving it.
+- A model folder serves only what the Cubism runtime loads: `.json`, `.moc3`, `.png`, `.jpg`/`.jpeg`,
+  `.webp`, and motion sounds as `.wav`, `.mp3` or `.ogg`. Any other file in it (a read-me page, a `.gif`
+  or `.bmp` texture) answers 404: convert such a texture to PNG.
 
 ## Browser caching
 

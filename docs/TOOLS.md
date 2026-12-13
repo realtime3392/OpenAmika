@@ -40,6 +40,12 @@ through her, and the Use page draws the exchange on her stage.
 [Hermes Agent](https://hermes-agent.nousresearch.com) (Nous Research) is a general computer-using agent: web
 research, a browser, a terminal, files. Tested with Hermes Agent 0.22.4 and 0.22.7.
 
+> **On Linux** (not tested with Hermes or nanoMuse yet): the steps below are written for Windows. Install Hermes the
+> way its own site says for Linux; its home there is `~/.hermes`, so step 3's settings go into `~/.hermes/.env`, which
+> is where the launcher looks for the key. The example's `"autostart"` entries are Windows paths: in
+> `config/tools.json` give Hermes `"command": "hermes", "args": ["gateway"]` (a bare name is found on your PATH; `~`
+> works in a path) without its `"cwd"`, and nanoMuse the path of its own Linux install.
+
 1. **Install it** from a normal PowerShell window (not as administrator):
 
    ```powershell
@@ -197,8 +203,10 @@ clipboard in between:
   about it, in character; `{user_name}` becomes your name.
 - Already have a `config\tools.json` (for the smart home, say)? Copy only the two entries into its
   `mcpServers`. Or open the Tools page, switch to **Professional** (top right), open **Raw config
-  (tools.json)**, edit and press **Save raw config**. In Simple mode the Tools page shows the servers' switches
-  and Start / Test buttons, but adding a server or a key needs Professional mode or the file.
+  (tools.json)**, edit and press **Save raw config** (a key saved before shows there as
+  `__OPENAMIKA_KEEP_SECRET__`: leave that as it is to keep the key). In Simple mode the Tools page shows
+  the servers' switches and Start / Test buttons, but adding a server or a key needs Professional mode or
+  the file.
 
 Then start her: `.\Start_OpenAmika.bat`. If she is already running, saving is enough: the brain reads the file
 within 30 seconds and starts the helper itself. On the Tools page, **Tools enabled** and the helper's card switch
@@ -263,7 +271,7 @@ below are what they say.
 
 | you see | why | what to do |
 |---|---|---|
-| card red, `agent unreachable`: `Hermes: nothing answers at http://127.0.0.1:8642/health …`, or `start failed`: `hermes did not come up after 3 start attempts …` | Hermes is not running, or it runs without its API server (no `API_SERVER_KEY`, or one under 16 characters or a placeholder) | `launch.py --check` shows `-- hermes key  API_SERVER_KEY in … is missing, shorter than 16 characters or a placeholder …`, and Hermes's own log `%LOCALAPPDATA%\hermes\logs\gateway.log` has no `API server listening on http://127.0.0.1:8642` line. Do step 3; a gateway that is already running reads its key only when it starts, so stop it (`hermes gateway stop`, or end `hermes.exe` in Task Manager) and press **Start** on the card |
+| card red, `agent unreachable`: `Hermes: nothing answers at http://127.0.0.1:8642 …`, or `start failed`: `hermes did not come up after 3 start attempts …` | Hermes is not running, or it runs without its API server (no `API_SERVER_KEY`, or one under 16 characters or a placeholder) | `launch.py --check` shows `-- hermes key  API_SERVER_KEY in … is missing, shorter than 16 characters or a placeholder …`, and Hermes's own log `%LOCALAPPDATA%\hermes\logs\gateway.log` has no `API server listening on http://127.0.0.1:8642` line. Do step 3; a gateway that is already running reads its key only when it starts, so stop it (`hermes gateway stop`, or end `hermes.exe` in Task Manager) and press **Start** on the card |
 | `Hermes is running but rejects the API key (HERMES_API_KEY in config/tools.json must equal API_SERVER_KEY …)`, or `-- hermes key  tools.json HERMES_API_KEY differs from API_SERVER_KEY in …` | the two keys differ | paste the `API_SERVER_KEY` from `%LOCALAPPDATA%\hermes\.env` into `HERMES_API_KEY` |
 | `-- hermes key  HERMES_API_KEY in config/tools.json is not set yet …` | the example's placeholder is still there | paste the key |
 | `!! agent hermes  not running, and its start command does not exist: …` (or `agent nanomuse`) | not installed where `autostart` says | install it, or fix `autostart` in `config\tools.json` |
@@ -273,7 +281,7 @@ below are what they say.
 | `agent refusing tasks`: `Hermes … is running but refused the last task (Hermes refused POST /v1/runs: HTTP 429 …)` | busy, shutting down, or the session belongs to another client | wait; a task it takes clears it (or 10 minutes) |
 | a note `Hermes refused the configured session 'openamika' (profile_mismatch …); using session 'openamika-<pc>' …` | a Hermes home copied from another PC | nothing: the bridge continues in a session of this install |
 | `Auxiliary Nous client unavailable` in `logs\agent-hermes.log` | Hermes's optional Nous features, unused with OpenRouter | nothing |
-| ``nanoMuse: nothing answers at http://127.0.0.1:8787/api/health (…) — is `nanomuse serve` running?`` | not running, or it stopped at once | `logs\agent-nanomuse.log`; exit code 98 = port 8787 is taken, `config.toml is not valid TOML` = backslashes in a path |
+| ``nanoMuse: nothing answers at http://127.0.0.1:8787 (…) — is `nanomuse serve` running?`` | not running, or it stopped at once | `logs\agent-nanomuse.log`; exit code 98 = port 8787 is taken, `config.toml is not valid TOML` = backslashes in a path |
 | `agent has no model`: `nanoMuse … is running but has no working model …`, or she says nanoMuse failed with `The model provider refused the API key. Check it under Connections.` | nanoMuse has no OpenRouter key, or a wrong one | `nanomuse vault set OPENROUTER_API_KEY --config …` again, and `api_key = "{{vault:OPENROUTER_API_KEY}}"` in its `config.toml`; then end `nanomuse.exe` in Task Manager, and OpenAmika starts it again. A model picked in nanoMuse's own web app (Connections) overrides `config.toml` |
 | `nanoMuse is running but rejects the token (…)` | `NANOMUSE_TOKEN_FILE` points at another data folder | point it at `<data_dir>\server_token` |
 | `nanoMuse is still starting (…)` / `agent starting…` | it is coming up | wait (up to 90 seconds) |
@@ -469,8 +477,36 @@ OpenRouter key's own usage counter remains the only complete number. What an age
 context for the relay and may be remembered like anything she said. The Tools page shows exactly
 what is enabled, every call with the words of yours that authorised it, and every job; the master
 switch removes everything from her context. `config/tools.json` holds the helpers' keys in plain text
-on your PC, and the Tools page's raw editor shows them: anyone who can open her pages can read them
-(with `Tailscale_Serve_OpenAmika.bat`, every device on your tailnet).
+on your PC, and they stay in the brain: the Tools page gets each value that is or may be a key as
+`__OPENAMIKA_KEEP_SECRET__`, and a save that sends that back keeps the value saved at the same place. Hidden are:
+
+- every value under `headers`;
+- a value under `env` or `autostart.env` whose name has key, apikey, token, secret, password, passwd, pass, pwd,
+  passphrase, auth, authorization, cookie, credential or bearer (or one of their plurals) as one of its words (split
+  at `_`, `-`, `.`, spaces and where small letters turn to capitals: `HERMES_API_KEY`, `X-Api-Key`, `apiKey`,
+  `API_KEYS`) or has a word ending in token, secret, password, passwd, passphrase, credential, apikey, accesskey,
+  privatekey, secretkey or another such key word (signingkey, sessionkey, …: `ACCESSTOKEN`, `MYPASSWORD`); or whose
+  value looks like a key: a known key format
+  (`sk-…`, `hf_…`, `Bearer …`, a JSON Web Token `eyJ….….…` such as a Home Assistant token), one run of 24 or more
+  letters, digits and `_+/=-` with no space, or an address with a user name and password or a `?` query in it;
+- `env` written as a list or a string, or spelled `Env` or `ENV` (OpenAmika reads only an `env` map), any value
+  under a name like those elsewhere in a server's entry or in `limits`, and a value under `tools` that is not a
+  policy (`auto`, `confirm`, `deny`);
+- any field at the top of the file other than `enabled`, `clerk_role`, `limits`, `iot_disclaimer` (the IoT safety
+  statement's acceptance) and `mcpServers`.
+
+The other `env` values (`HERMES_URL`, `HERMES_INSTRUCTIONS`, `HERMES_SESSION`, a switch such as
+`HERMES_SURFACE_BROWSER`) show as they are. To change a hidden value, type the new value in its place in the raw
+editor. A renamed server, and a header whose server URL changed, need their values typed again. A save keeps the
+fields OpenAmika reads (an `Env` map, `env` as a list or an `inputs` field is left out of what it writes). A key
+written into `args`, a URL or a start command shows on the page like the rest of the entry, so keep keys in `env` or
+`headers`. The page's other fields follow the same rule: the limits show as the raw editor shows them, and a
+server's policies list only `auto`, `confirm` and `deny`. In a helper's health, error, job, log or tool description,
+and in what a click on the page (Test, Start, stop or answer a job, approve, a smart-home switch or pairing) brings
+back, each hidden value of eight characters or more shows as `(hidden)`, a header's token also without its
+`Bearer `; an agent's health and its jobs name its address by scheme, host and port only. A
+`%VARIABLE%` in a start command shows on the page by its name; only the logs (`logs\agent-<name>.log`) have the
+command as it ran.
 
 ## Requirements
 

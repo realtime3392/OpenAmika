@@ -7,10 +7,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 
 import pytest
+from test_linux_scripts import copy_scripts, fake_python, run
 
 ROOT = Path(__file__).resolve().parents[1]
 PS1 = ROOT / "scripts" / "update_openamika.ps1"
@@ -57,7 +59,7 @@ def test_her_memory_and_the_backups_are_never_committed():
 
 def test_the_setups_never_touch_her_memory():
     for script in ("scripts/setup_core.py", "scripts/setup_tts.py", "scripts/download_sensevoice.py",
-                   "scripts/setup_windows.ps1"):
+                   "scripts/setup_windows.ps1", "scripts/setup_linux.sh"):
         text = (ROOT / script).read_text("utf-8")
         assert not re.search(r"memory_f|brain[\\/]+memories", text), script
 
@@ -147,3 +149,108 @@ def test_a_file_both_sides_changed_keeps_the_persons_version(older_clone):
     assert json.loads((her / "config" / "build_f.json").read_text("ascii")) == json.loads(edited)   # no markers
     assert git(her, "status", "--porcelain", "--untracked-files=no").split() == ["M", "config/build_f.json"]
     assert "OpenAmika update" in git(her, "stash", "list")                    # her edit stays in the stash list as well
+
+
+@pytest.fixture
+def linux_clone(tmp_path):
+    if sys.platform != "linux" or not shutil.which("git"):
+        pytest.skip("needs Linux and git")
+    origin, her = tmp_path / "origin", tmp_path / "her copy"
+    copy_scripts(origin)
+    (origin / "launch.py").touch()
+    (origin / "config").mkdir()
+    (origin / "config/build_f.json").write_text(BUILD_F % "", encoding="utf-8")
+    (origin / "brain").mkdir()
+    (origin / "brain/requirements.txt").write_text("first\n", encoding="utf-8")
+    (origin / "scripts/MekaHime_Amika.manifest.json").write_text("{}\n", encoding="utf-8")
+    (origin / "scripts/setup_core.py").write_text(
+        "import sys\nprint('core step', repr(sys.argv[1:]))\n", encoding="utf-8")
+    (origin / "scripts/setup_tts.py").write_text(
+        "import sys\nassert sys.argv[1:] in (['--verify'], [])\nprint('voice step', repr(sys.argv[1:]))\n",
+        encoding="utf-8")
+    (origin / ".gitignore").write_text("memory_f/\nsettings.json\nbrain/.env\nbackups/\n", encoding="utf-8")
+    git(tmp_path, "init", "-q", "-b", "main", "origin")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-q", "-m", "before update")
+    git(tmp_path, "clone", "-q", "origin", her.name)
+    (her / "memory_f").mkdir()
+    (her / "memory_f/ledger.json").write_bytes(MEMORY)
+    (her / "settings.json").write_text(json.dumps({"brain_python": sys.executable}), encoding="utf-8")
+    (her / "brain/.env").write_text("DUMMY_SETTING=private-test-data\n", encoding="utf-8")
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"outside the checkout")
+    (her / "memory_f/outside").symlink_to(outside)
+    return origin, her
+
+
+@pytest.mark.parametrize("change", ["different files", "same file", "delete file"])
+def test_linux_update_backs_up_user_data_and_reinstalls_changed_parts(linux_clone, tmp_path, change):
+    origin, her = linux_clone
+    shim_dir = tmp_path / "bin"
+    shim_dir.mkdir()
+    fake_python(shim_dir / "python3.11", "3.11")
+    env = {**os.environ, "PATH": f"{shim_dir}{os.pathsep}{os.environ.get('PATH', '')}"}
+    local = her / "config/build_f.json"
+    written = BUILD_F % ',\n  "local_edit": true'
+    if change == "delete file":
+        local.unlink()
+    else:
+        local.write_text(written, encoding="utf-8")
+    if change != "different files":
+        (origin / "config/build_f.json").write_text(BUILD_F % ',\n  "upstream_edit": true', encoding="utf-8")
+    (origin / "brain/requirements.txt").write_text("second\n", encoding="utf-8")
+    (origin / "scripts/MekaHime_Amika.manifest.json").write_text('{"updated": true}\n', encoding="utf-8")
+    git(origin, "add", "-A")
+    git(origin, "commit", "-q", "-m", "update the setup inputs")
+
+    result = run(her, "update_openamika.sh", cwd=her.parent, env=env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert git(her, "rev-parse", "HEAD") == git(origin, "rev-parse", "HEAD")
+    assert git(her, "diff", "--diff-filter=U", "--name-only") == ""
+    if change == "delete file":
+        assert not local.exists()
+    else:
+        assert local.read_text(encoding="utf-8") == written
+    assert bool(git(her, "stash", "list")) == (change != "different files")
+    assert "core step ['--check']" in result.stdout and "core step ['--no-token-prompt']" in result.stdout
+    assert "voice step ['--verify']" in result.stdout and "voice step []" in result.stdout
+    assert "private-test-data" not in result.stdout + result.stderr
+
+    backup, = (her / "backups").glob("update-*.zip")
+    assert backup.stat().st_mode & 0o777 == 0o600
+    with zipfile.ZipFile(backup) as archive:
+        assert archive.read("memory_f/ledger.json") == MEMORY
+        assert archive.read("settings.json") == (her / "settings.json").read_bytes()
+        assert archive.read("brain/.env") == (her / "brain/.env").read_bytes()
+        assert "memory_f/outside" not in archive.namelist()
+        if change != "delete file":
+            assert archive.read("config/build_f.json").decode() == written
+
+    repeated = run(her, "update_openamika.sh", env=env)
+    assert repeated.returncode == 0, repeated.stdout + repeated.stderr
+    assert len(list((her / "backups").glob("update-*.zip"))) == 2
+    assert "core step ['--no-token-prompt']" not in repeated.stdout and "voice step []" not in repeated.stdout
+
+
+def test_linux_update_restores_user_changes_if_pull_is_not_fast_forward(linux_clone):
+    origin, her = linux_clone
+    (origin / "upstream.txt").touch()
+    git(origin, "add", "upstream.txt")
+    git(origin, "commit", "-q", "-m", "upstream commit")
+    (her / "local.txt").touch()
+    git(her, "add", "local.txt")
+    git(her, "commit", "-q", "-m", "local commit")
+    local = her / "config/build_f.json"
+    local.write_text(BUILD_F % ',\n  "staged_edit": true', encoding="utf-8")
+    git(her, "add", "config/build_f.json")
+    local.write_text(BUILD_F % ',\n  "unstaged_edit": true', encoding="utf-8")
+    before = git(her, "rev-parse", "HEAD")
+    staged, unstaged = git(her, "diff", "--staged"), git(her, "diff")
+
+    result = run(her, "update_openamika.sh")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert git(her, "rev-parse", "HEAD") == before
+    assert (git(her, "diff", "--staged"), git(her, "diff")) == (staged, unstaged)
+    assert git(her, "stash", "list") == ""
+    assert len(list((her / "backups").glob("update-*.zip"))) == 1
+    assert "core step" not in result.stdout and "voice step" not in result.stdout

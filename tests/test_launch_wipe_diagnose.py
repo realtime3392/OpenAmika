@@ -3,6 +3,7 @@ temporary checkouts, stand-ins for her brain and gateway on free ports, no GPU o
 import contextlib
 import http.server
 import json
+import os
 import sys
 import threading
 import zipfile
@@ -100,6 +101,56 @@ def test_wipe_memory_while_she_is_not_running_backs_up_then_wipes_on_disk(checko
     assert UsageMeter(ledger).active_requests() == []
 
 
+SHIPPED = json.loads((ROOT / 'config' / 'build_f.json').read_text('utf-8-sig'))
+SHIPPED_EMBEDDING = {key: SHIPPED[key] for key in ('embedding_provider', 'embedding_model') if key in SHIPPED}
+
+
+def memory_made_with(checkout, model, settings):
+    """Her memory as the brain makes it with config/build_f.json holding settings: one memory, and the marker
+    (memory_f/live/embedding.json) naming the embedding model its vectors come from."""
+    import shutil
+    shutil.rmtree(checkout / 'memory_f' / 'live')
+    (checkout / 'config' / 'build_f.json').write_text(json.dumps({'memory_profile': 'live', **settings}), 'utf-8')
+    memory = MemoryRuntime(checkout / 'memory_f' / 'live', embedding_model=model)
+    memory.archive({'id': 'e1', 'time': '2026-11-01T10:00:00Z', 'user': 'My cat is Miso.', 'assistant': 'Cute!',
+                    'source_kind': 'conversation'})
+    memory.close()
+
+
+@pytest.mark.parametrize('model, settings', [
+    ('bge-m3-d768', SHIPPED_EMBEDDING),                                  # a new install: config/build_f.json as shipped
+    ('bge-m3-d768', {'embedding_provider': 'local'}),
+    ('gemini-embedding-2', {}),                                          # older installs: Google's embedding model
+    ('gemini-embedding-2', {'embedding_provider': 'gemini'}),
+])
+def test_wipe_memory_while_she_is_not_running_uses_the_embedding_model_her_brain_uses(checkout, model, settings):
+    """The wipe on disk opens her memory with the embedding model the brain would use (brain/f_bridge.py reads it
+    from config/build_f.json): the local embedder's bge-m3-d768 on an install made by the setup, Google's
+    gemini-embedding-2 on one that uses it. The memory store refuses any other model."""
+    assert SHIPPED_EMBEDDING == {'embedding_provider': 'local', 'embedding_model': 'bge-m3-d768'}
+    memory_made_with(checkout, model, settings)
+    out = []
+    assert launch.wipe_memory(ports_cfg(), out=out.append) == 0, out
+    assert 'not running' in out[-1] and 'Backup:' in out[-1]
+    assert MemoryRuntime(checkout / 'memory_f' / 'live', embedding_model=model).status()['events'] == 0
+    marker = json.loads((checkout / 'memory_f' / 'live' / 'embedding.json').read_text('utf-8'))
+    assert marker['model'] == model
+    assert not (checkout / 'memory_f' / 'reset_pending_live.json').exists()
+
+
+def test_wipe_memory_while_she_is_not_running_refuses_vectors_of_another_model_and_changes_nothing(checkout):
+    """build_f.json names the local embedder, but the memory holds Google's vectors: her brain refuses to start on it
+    until migrate_embeddings.py has moved them, and the wipe says the same, with nothing written."""
+    memory_made_with(checkout, 'gemini-embedding-2', {'embedding_provider': 'local'})
+    out = []
+    assert launch.wipe_memory(ports_cfg(), out=out.append) == 1
+    assert 'holds vectors of gemini-embedding-2' in out[-1] and 'bge-m3-d768' in out[-1]
+    assert 'migrate_embeddings.py' in out[-1]
+    assert not (checkout / 'memory_f' / 'backups').exists()
+    assert not (checkout / 'memory_f' / 'reset_pending_live.json').exists()
+    assert MemoryRuntime(checkout / 'memory_f' / 'live').status()['events'] == 1
+
+
 def test_wipe_memory_while_she_runs_goes_through_her_gateway_and_offers_force(checkout):
     cfg, seen = ports_cfg(), []
     gateway = f"http://127.0.0.1:{cfg['chat_port']}"
@@ -127,6 +178,9 @@ def test_wipe_memory_refuses_a_port_holder_that_is_not_her_brain(checkout):
         out = []
         assert launch.wipe_memory(cfg, out=out.append) == 1
     assert 'does not answer like her brain' in out[-1]
+    # what to do first, in each system's own words: Windows' are the ones it always had
+    assert out[-1].endswith('stop OpenAmika (Stop_OpenAmika.bat), then run this again.' if os.name == 'nt' else
+                            'run ./stop_openamika.sh (or press Ctrl+C), then run this again.')
     assert MemoryRuntime(checkout / 'memory_f' / 'live').status()['events'] == 1
 
 
@@ -159,6 +213,38 @@ def test_diagnose_zip_has_the_report_log_tails_and_no_secret(checkout):
     assert settings['hf_token'] == '<removed>' and settings['brain_port'] == cfg['brain_port']
     assert any(c['name'] == 'brain python' for c in report['checks'])
     assert 'RTX Test 8GB' in system and 'disk:' in system and 'launcher python' in system
+    # The report of her last start goes through launch.without_words() on its way into the zip (a component that
+    # stopped quotes its log there: test_launch_diagnose_words.py). The pre-flight's own rows stay as they are.
+    assert len(report['checks']) >= 10 and launch.without_words(report) == report
+
+
+def test_diagnose_cuts_a_saved_key_without_its_scheme_and_written_into_a_url(checkout):
+    """A helper's header is saved with its scheme ("Bearer <token>", "Basic <credentials>"), and a log may write the
+    token alone; a bot token written into a URL is percent-encoded (the ':' of a Telegram token as %3A, upper or lower
+    case); spaces saved around a value are not part of the key. Each of these is cut from the zip like the value as it
+    was saved."""
+    from urllib.parse import quote
+    bearer, basic, spaced = 'hass-' + 'b' * 40, 'dXNlcjpwYXNzd29yZC0xMjM0NQ==', 'tok-spaces-0123456789'
+    telegram, padded = '1234567890:AA' + 'c' * 33, 'pad-' + 'd' * 30
+    (checkout / 'config' / 'tools.json').write_text(json.dumps({'mcpServers': {
+        'home': {'url': 'http://127.0.0.1:8123/mcp', 'headers': {'Authorization': f'Bearer {bearer}'}},
+        'files': {'url': 'http://127.0.0.1:9000/mcp', 'headers': {'Authorization': f'Basic  {basic}'}},
+        'notes': {'url': 'http://127.0.0.1:9100/mcp', 'headers': {'Authorization': f'  Bearer    {spaced}  '}},
+        'pad': {'command': 'pad', 'env': {'PAD_API_KEY': f' {padded} '}}}}), 'utf-8')
+    (checkout / 'config' / 'messengers.json').write_text(json.dumps({'telegram': {'token': telegram}}), 'utf-8')
+    logs = checkout / 'logs'
+    logs.mkdir()
+    encoded = quote(telegram, safe='')
+    (logs / 'brain.log').write_text('\n'.join([f'HASS_TOKEN={bearer}', f'the files server sent {basic} back',
+                                               f'GET https://api.telegram.org/bot{encoded}/getMe',
+                                               f'url-encoded {encoded.replace("%3A", "%3a")}',
+                                               f'notes refused {spaced}.', f'pad key={padded};', 'line kept']), 'utf-8')
+    with zipfile.ZipFile(launch.diagnose(None, out=lambda *a: None)) as bundle:
+        brain_log = bundle.read('logs/brain.log').decode('utf-8')
+    assert bearer not in brain_log and basic not in brain_log and 'cccccccccc' not in brain_log, brain_log
+    assert brain_log.splitlines() == ['HASS_TOKEN=<removed>', 'the files server sent <removed> back',
+                                      'GET https://api.telegram.org/bot<removed>/getMe', 'url-encoded <removed>',
+                                      'notes refused <removed>.', 'pad key=<removed>;', 'line kept']
 
 
 def test_diagnose_works_before_the_setup_made_settings_json(checkout):

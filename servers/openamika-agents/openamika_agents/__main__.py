@@ -9,6 +9,7 @@ import argparse
 import sys
 
 from .adapters import ADAPTERS
+from .adapters.base import shown_url
 from .server import build_server
 
 
@@ -22,7 +23,8 @@ def main(argv=None) -> int:
                         help="seconds a job may run before it is marked failed (default 900)")
     args = parser.parse_args(argv)
     adapter = ADAPTERS[args.agent](timeout_s=args.timeout)
-    print(f"[openamika-agents] {args.agent} bridge → {adapter.base}", file=sys.stderr, flush=True)
+    # the brain's log, and so a diagnose zip, gets this line: the address without what may be written into it
+    print(f"[openamika-agents] {args.agent} bridge → {shown_url(adapter.base)}", file=sys.stderr, flush=True)
     build_server(adapter, settle_s=args.settle).run(transport="stdio")
     return 0
 

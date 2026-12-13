@@ -1,14 +1,29 @@
 # Hane 前端协议
 
-服务端：Flask + Flask-SocketIO，默认 `http://localhost:5000`。
+服务端：Flask + Flask-SocketIO，只监听 `127.0.0.1`，端口是 settings.json 的 `brain_port`（默认 5202，启动器用 `HANE_PORT` 传入）。
 
-对话走 **WebSocket**（Socket.IO），其他（模型列表、记忆整理、阶段切换等）走 **HTTP**。
+对话走 **WebSocket**（Socket.IO，只开 WebSocket 传输），其他（设置、工具、记忆重置等）走 **HTTP**。
+
+**只接本机上 OpenAmika 自己的程序**（`f_local.py`）：请求必须来自本机（对端地址 `REMOTE_ADDR` 是回环地址），Host 必须是
+`localhost`、`127.0.0.1` 或 `[::1]`（端口不限），不能带 `Origin` 头，也不能带浏览器才加的头：`Sec-Fetch-*`（`Sec-Fetch-Site`、
+`Sec-Fetch-Mode`、`Sec-Fetch-Dest`、`Sec-Fetch-User` 等）、`Sec-Purpose`、`Purpose`（预取、预渲染），否则 HTTP 和 Socket.IO 一律回 400。
+唯一的例外是在浏览器里直接输入大脑的地址：`GET /`，`Sec-Fetch-Site: none`，且没有 `Sec-Purpose`/`Purpose`，跳转到她的网页。
+浏览器拿到的回应里没有 CORS 头（Socket.IO 设了 `cors_credentials=False`）。网页从不直接连大脑，都经发声端（`speech/api.py`）转发。
+python-socketio 的 `AsyncClient`（aiohttp）不发 Origin；同步的 `Client` 走 WebSocket 时 websocket-client 默认会带上 Origin，
+要在建 `Client` 时传（`connect()` 不收这个参数）：
+`socketio.Client(websocket_extra_options={"suppress_origin": True}).connect(url, transports=["websocket"])`。
+
+GET 接口只能读（最多探测一下，或者像 Smart home 面板的 `GET /api/build_f/iot` 那样连上一个已经开启的工具服务器、只问它读的东西），
+会改东西的一律用 POST。
 
 ---
 
 ## 1. WebSocket（对话）
 
-连接地址：与服务同源，走 Socket.IO，自动协商 `websocket`（退化 `polling`）。
+连接地址：`http://127.0.0.1:<brain_port>`（默认 5202；发声端用 `HANE_URL`），走 Socket.IO，**只有 WebSocket 传输**
+（`SocketIO(..., transports=["websocket"])`）：HTTP 长轮询（`transport=polling`）和它的 JSONP 形式（`j=`）一律回 400。
+客户端要指定 `transports=["websocket"]`（python-socketio 默认先走 polling，连不上）：发声端和 messengers 服务都是
+`AsyncClient.connect(url, transports=["websocket"])`。连的是本机上她自己的程序，不带 Origin（见上）；网页连不上，只能经发声端的 `/ws/dialog`。
 
 ### 1.1 客户端 → 服务端
 
@@ -54,7 +69,7 @@
 > 边缘情况说明：服务端 `protect` 和 `message` 两个 handler 在不同线程并发跑。若某轮 `protect` 和下一条 `message` 由于网络抖动等原因几乎"贴着到"服务端，`message` 可能先抢到 `_hist_lock` 并把尚未 protected 的那条（已完成生成的）turn 当作未保护的推测轮次 prune 掉。
 > 真实场景里用户停嘴 → 发 `protect` → 用户再开口 → STT 出转写 → 发 `message`，这条链路天然有秒级间隔，基本不会触发。如果需要绝对规避，前端可以用 `socket.emitWithAck('protect', {})` / `sio.call('protect', {})` 等 ACK 再继续。
 
-> 没有 TTS 的调试场景（比如 `index.html`）可以在每次 `end` 之后自动发 `protect`，模拟"TTS 全程没被打断"的情况。
+> 没有 TTS 的客户端（比如一个调试用的 python-socketio 脚本）可以在每次 `end` 之后自动发 `protect`，模拟"TTS 全程没被打断"的情况；messengers 服务则在她的第一条消息送达时发。
 
 ### 1.2 服务端 → 客户端
 
@@ -108,60 +123,35 @@ WebSocket 断开时，所有归属这个 `sid` 的在跑生成按 `discard` 取�
 
 ## 3. HTTP 接口
 
-### `GET /` — 调试 UI
+和 Socket.IO 一样只接本机程序（见开头）。
 
-返回 `templates/index.html`。仅测试用。
+### `GET /` — 跳转
 
-### `GET /api/relationship_stage` / `POST /api/relationship_stage`
+把浏览器重定向到她的网页（`AMIKA_CHAT_URL`，启动器传 `http://localhost:<chat_port>`）。
 
-查询/切换当前关系阶段（给调试 UI 用的；生产前端一般不动）。
+### `GET /api/evo/health`
 
-```http
-GET  → {"current": 0, "stages": [{"index": 0, "name": "..."}, ...]}
-POST  {"stage": 1}  → {"current": 1, "name": "..."}
-```
+健康检查（启动器用）：`{"app": "OpenAmika", "component": "brain", "status": "ok"}`。
 
-### `POST /api/reload`
+### `GET /api/models`
 
-重新加载 `例子.txt` / `表层.txt` / `记忆1.txt`。改模板文件后按一下。
+`AVAILABLE_MODELS` 的列表。各角色的模型在 Setup 页选（`/api/build_f/models`）。
 
-```json
-{"ok": true, "deep_length": 12345, "surface_length": 6789}
-```
+### `/api/build_f/*`
 
-### `GET /api/template`
+Setup 页、工具页等的控制接口（f_controls、f_tools、f_persona、f_reset、f_ollama、f_compat）。网页经发声端转发；
+POST 要带 `X-Build-F-Action` 头。
 
-调试用，返回当前深层 prompt 的长度等信息。
+### `POST /api/clear_memory` / `POST /api/consolidate`
 
-### `POST /api/clear_memory`
+已停用，固定回 409。清空记忆用 `POST /api/build_f/wipe`（要带确认；Setup 页经发声端转发，发声端没开时
+`launch.py --wipe-memory` 直连大脑）；记忆由 F 证据库逐轮写入。
 
-**清空**所有对话记录和已整理的记忆。慎用。
+### 已删除
 
-```json
-{"status": "ok"}
-```
-
-### `POST /api/consolidate` — 手动触发记忆整理（SSE）
-
-```json
-{
-  "level": "10min",
-  "checkpoint": "4 2",
-  "hour": 4,
-  "period_name": "清晨"
-}
-```
-
-- 记忆整理固定用 `claude-4.6-sonnet`，前端不用传 `model`
-- `level` 可选：`10min` / `hour` / `period`
-- 不给 `checkpoint` 时按当前时间推算
-
-返回 `text/event-stream`，每行 `data: {...}`：
-- `{"t": "..."}` 流式片段
-- `{"done": true, "raw": "...", "memory_id": "..."}`
-- `{"error": "..."}`
-
-正常情况下不用前端调用，后台整理线程会自动跑。
+旧控制台的调试接口 `/api/think`、`/api/relationship_stage`、`/api/surface_model`、`/api/deep_model`、
+`/api/thinking_model`、`/api/reload`、`/api/template` 已删除（404）：模型在 Setup 页选，关系阶段固定为
+`_RELATIONSHIP_STAGE`，模板开机时加载、在 persona 页保存后重新加载。
 
 ---
 

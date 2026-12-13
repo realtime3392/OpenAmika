@@ -593,3 +593,70 @@ def test_the_license_question_counts_the_doll_only_when_it_can_come(hub, monkeyp
     rc, rows, _ = run(hub)
     assert asked == [1] and rc == 1 and "license was not accepted" in rows[PAPER_DOLL][1]   # declined: not downloaded
     assert rows[VOICE][0] == "OK" and not hub.doll.exists()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="POSIX venv symlinks")
+def test_launcher_distinguishes_venvs_that_share_the_same_base_python(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "ROOT", tmp_path)
+    monkeypatch.setattr(st, "ROWS", [])
+    engine = tmp_path / "vendor/tts-engine"
+    vpy = st.venv_python(engine)
+    brain = tmp_path / "envs/brain/bin/python"
+    for path in (vpy, brain):
+        path.parent.mkdir(parents=True)
+        path.symlink_to(sys.executable)
+    settings = tmp_path / "settings.json"
+    for path, mark in ((brain, "--"), (vpy, "OK")):
+        cfg = {"tts_character": st.VOICE_ID, "services": {"tts": {
+            "command": [str(path.relative_to(tmp_path)), "main.py"], "cwd": "vendor/tts-engine"}}}
+        settings.write_text(json.dumps(cfg), encoding="utf-8")
+        st.check_launcher(engine)
+        assert st.ROWS[-1][0].strip() == mark
+
+
+def test_verify_engine_reports_changed_requirements(tmp_path, monkeypatch):
+    engine = tmp_path / "engine"
+    vpy = st.venv_python(engine)
+    vpy.parent.mkdir(parents=True)
+    vpy.touch()
+    req = tmp_path / "requirements-tts.txt"
+    req.write_text("first\n", encoding="utf-8")
+    cons = vpy.parent.parent / "openamika-constraints.txt"
+    cons.touch()
+    stamp = cons.with_name("openamika-requirements.sha256")
+    stamp.write_text(st.requirements_digest(req, cons), encoding="utf-8")
+    monkeypatch.setattr(st, "SOURCE_ENGINE", tmp_path)
+    monkeypatch.setattr(st, "check_tts_py", lambda path: None)
+    ver = type("VerifiedFiles", (), {"ok": lambda *args: True})()
+    st.verify_engine(engine, ver)
+    req.write_text("second\n", encoding="utf-8")
+    with pytest.raises(st.SetupError, match="requirements-tts.txt has changed"):
+        st.verify_engine(engine, ver)
+
+
+def test_linux_voice_package_failure_names_build_tools(tmp_path, monkeypatch):
+    engine = tmp_path
+    (engine / "requirements-tts.txt").write_text("python_mecab_ko==1.3.7\n", encoding="utf-8")
+    cons = tmp_path / "constraints.txt"
+    cons.touch()
+    monkeypatch.setattr(st, "IS_LINUX", True)
+    monkeypatch.setattr(st, "py_version", lambda *args: (3, 12, 0))
+
+    def pip_failure(*args):
+        raise st.SetupError("Failed building wheel")
+
+    monkeypatch.setattr(st, "pip", pip_failure)
+    with pytest.raises(st.SetupError, match=r"build-essential python3\.12-dev.*pacman -S base-devel"):
+        st.ensure_requirements(st.venv_python(engine), engine, cons, reinstall=False)
+
+
+def test_linux_uses_system_ffmpeg_with_opus_without_a_download(tmp_path, monkeypatch):
+    monkeypatch.setattr(st, "IS_WIN", False)
+    monkeypatch.setattr(st, "IS_LINUX", True)
+    monkeypatch.setattr(st, "ROWS", [])
+    monkeypatch.setattr(st.shutil, "which", lambda name: "/usr/bin/ffmpeg")
+    monkeypatch.setattr(st, "ffmpeg_info", lambda exe: "ffmpeg version test")
+    monkeypatch.setattr(st, "download_ffmpeg", lambda *args: pytest.fail("tried to download ffmpeg"))
+    st.ensure_ffmpeg(tmp_path, None, keep=False)
+    assert st.ROWS[-1][:2] == ("OK ", "ffmpeg")
+    assert "/usr/bin/ffmpeg (system;" in st.ROWS[-1][2]

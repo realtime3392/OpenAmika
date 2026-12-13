@@ -18,16 +18,27 @@ set "CHAT="
 for /f "usebackq delims=" %%p in (`powershell -NoProfile -Command "(Get-Content settings.json -Raw | ConvertFrom-Json).chat_port"`) do set "CHAT=%%p"
 if "%CHAT%"=="" set "CHAT=53000"
 
+rem "call tailscale": this script goes on afterwards whatever form the CLI takes (a .cmd returns only through call).
+rem No ")" in an echo inside a block: it would end the block, and the script would stop there.
 if /i "%~1"=="off" (
-  tailscale serve --https=%SERVE_PORT% off
+  call tailscale serve --https=%SERVE_PORT% off
   echo Tailscale Serve mapping on port %SERVE_PORT% removed.
   pause
   exit /b 0
 )
 
-tailscale serve --bg --https=%SERVE_PORT% http://127.0.0.1:%CHAT%
+rem Her pages answer her Tailscale name only on a port other than her chat port (speech/local_guard.py).
+if "%CHAT%"=="%SERVE_PORT%" (
+  echo Her chat port is %CHAT%, the port this mapping would use as well. OpenAmika answers her Tailscale name only
+  echo on a port other than her chat port: change SERVE_PORT in this file, or chat_port in settings.json, then run
+  echo this again. Nothing was changed.
+  pause
+  exit /b 1
+)
+
+call tailscale serve --bg --https=%SERVE_PORT% http://127.0.0.1:%CHAT%
 if errorlevel 1 (
-  echo Serve failed. Is HTTPS enabled for your tailnet (MagicDNS + HTTPS certificates)?
+  echo Serve failed. Is HTTPS enabled for your tailnet? It needs MagicDNS and HTTPS certificates.
   pause
   exit /b 1
 )
@@ -37,6 +48,7 @@ for /f "usebackq delims=" %%h in (`powershell -NoProfile -Command "(tailscale st
 echo.
 echo OpenAmika on your tailnet (any of your devices):
 echo     https://%TSHOST%:%SERVE_PORT%/
-echo The mapping is tailnet-only and persists across reboots. Remove with:
+echo The mapping is tailnet-only and persists across reboots. Keep Tailscale Funnel off for port %SERVE_PORT%:
+echo her pages are for your own devices. Remove the mapping with:
 echo     Tailscale_Serve_OpenAmika.bat off
 pause

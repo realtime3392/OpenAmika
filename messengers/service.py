@@ -9,6 +9,9 @@ config/messengers.json, and a small HTTP API on 127.0.0.1:5215 for the Setup pag
   POST /api/config         save settings from the Setup page; bots start/stop/restart to match
   POST /api/text {text}    a local text channel: her replies to one message, as JSON (scripts, checks)
 
+Only programs on this PC may call it (local_callers_only): a request that names another host, or that carries an
+Origin header (a web page), is refused, and each POST needs the header X-Build-F-Action: messengers and a JSON body.
+
 Text only: no TTS, no stage. A message from an allowed user becomes one brain turn; her quick line
 (surface) and her real reply (deep) go out as plain messages, split to the platform's limit. The turn is
 "protected" in the brain once her first message is delivered (what the first TTS audio does on stage).
@@ -41,6 +44,7 @@ import time
 import uuid
 from collections import deque
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import aiohttp
 from aiohttp import web
@@ -1494,8 +1498,42 @@ class Service:
                 "discord_library": discord is not None, "config_path": str(CONFIG_PATH)}
 
 
+LOCAL_NAMES = ("localhost", "127.0.0.1", "::1")     # this PC's own names: what the gateway and the launcher call
+
+
+def local_name(host):
+    """True when a request's Host header names this PC. A page from another site can make its own name lead to
+    127.0.0.1 (DNS rebinding) and so reach this port, but the name it sends is still its own."""
+    try:
+        return bool(host) and urlsplit("//" + host).hostname in LOCAL_NAMES
+    except ValueError:                  # a malformed name, such as "[::1"
+        return False
+
+
+@web.middleware
+async def local_callers_only(request, handler):
+    """Only programs on this PC call this API: the speech gateway (the Setup page's "Text her" card goes through it),
+    the launcher's light and local scripts. None of them sends an Origin header, and a browser puts one on whatever a
+    web page posts, so a request that carries one is refused, whichever site the page is on. A change also needs the
+    gateway's action header and a JSON body, the brain's own rule (brain/f_controls.py): an HTML form can send
+    neither, and request.json() alone would read a text/plain body as JSON."""
+    def refused(status, error):
+        return web.json_response({"ok": False, "error": error}, status=status)
+
+    if not local_name(request.headers.get("Host")):         # not request.host: with no Host it gives this PC's name
+        return refused(400, "This service answers only to this PC's own names (localhost, 127.0.0.1).")
+    if "Origin" in request.headers:
+        return refused(403, "Requests from web pages are refused: the Setup page goes through the speech gateway.")
+    if request.method not in ("GET", "HEAD"):
+        if request.headers.get("X-Build-F-Action") != "messengers":
+            return refused(403, "Send the header X-Build-F-Action: messengers (docs/MESSENGERS.md).")
+        if request.content_type != "application/json":
+            return refused(415, "JSON is required (Content-Type: application/json).")
+    return await handler(request)
+
+
 def build_app(service: Service) -> web.Application:
-    app = web.Application(client_max_size=64 * 1024)
+    app = web.Application(client_max_size=64 * 1024, middlewares=[local_callers_only])
 
     async def health(_request):
         return web.json_response(service.health())

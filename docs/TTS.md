@@ -1,7 +1,8 @@
 # TTS: the contract, the voice server, and the voice adapter
 
-**Her voice is one command away.** `envs\brain\Scripts\python.exe scripts\setup_tts.py` (after the core setup,
-`powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1`; any Python 3.11 runs it) installs Amika's voice
+**Her voice is one command away.** `envs\brain\Scripts\python.exe scripts\setup_tts.py` on Windows (or
+`envs/brain/bin/python scripts/setup_tts.py` on Linux, after `scripts/setup_windows.ps1` / `scripts/setup_linux.sh`;
+any Python 3.11 runs it) installs Amika's voice
 and her Live2D model from Hugging Face
 (personal-use license, 18+; the script shows it and asks you to accept it first) and the OpenAmika voice server
 (`vendor/tts-engine`, a MekaHime build of GPT-SoVITS, MIT), and `settings.example.json` already has the launcher
@@ -40,7 +41,8 @@ OpenAmika ships its own: the **OpenAmika voice server** (`vendor/tts-engine/main
 GPT-SoVITS v2ProPlus, MIT), derived from the OpenSakura voice server. One command installs it with Amika's voice:
 
 ```text
-envs\brain\Scripts\python.exe scripts\setup_tts.py     type yes to accept her license; --cpu without an NVIDIA GPU
+envs\brain\Scripts\python.exe scripts\setup_tts.py     # Windows (type yes to accept her license; --cpu without an NVIDIA GPU)
+envs/brain/bin/python scripts/setup_tts.py             # Linux   (same flags)
 ```
 
 - First Amika's voice, her Live2D model and the paper doll that stands in for her helpers, from the Hugging Face

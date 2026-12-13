@@ -3,10 +3,11 @@ name: tests
 # The offline test suite (README_IF_YOU_ARE_AI_AGENT.md, section 10): no GPU, no models, no keys. Replay tests that
 # need MekaHime's archived corpora skip themselves. -k "not live" deselects every test whose name contains "live" (a
 # substring match): only a test that needs a running stack may be named so (test_live_*; none today), and
-# tests/test_ci_filter.py keeps the word out of every other test name.
+# tests/test_ci_filter.py keeps the word out of every other test name. A push to a ci/linux-* branch runs these
+# suites next to linux-check.yml's whole stack on Linux.
 on:
   push:
-    branches: [main]
+    branches: [main, 'ci/linux-*']
   pull_request:
   workflow_dispatch:
 
@@ -15,7 +16,11 @@ permissions:
 
 jobs:
   browser:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     defaults:
       run:
@@ -29,11 +34,20 @@ jobs:
         with:
           version: '11.1.0'
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec playwright install chromium
+      - name: Install Chromium
+        if: runner.os != 'Linux'
+        run: pnpm exec playwright install chromium
+      - name: Install Chromium and system dependencies
+        if: runner.os == 'Linux'
+        run: pnpm exec playwright install --with-deps chromium
       - run: pnpm test
 
   offline:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
       PYTHONUTF8: "1"
@@ -49,10 +63,21 @@ jobs:
             requirements-dev.txt
       - name: Install the brain and test dependencies
         run: python -m pip install -r brain/requirements.txt -r requirements-dev.txt
+      - name: Shell scripts (shellcheck, errors only)
+        # a parse error, or a script saved with Windows line endings (SC1017), stops a Linux script before it runs
+        if: runner.os == 'Linux'
+        run: |
+          command -v shellcheck >/dev/null || { sudo apt-get update && sudo apt-get install -y shellcheck; }
+          shellcheck --version
+          shellcheck --severity=error start_openamika.sh start_openamika_pet.sh stop_openamika.sh update_openamika.sh \
+            scripts/setup_linux.sh scripts/pet_apparmor.sh .github/linux-check/*.sh
       - name: Offline test suite
-        # The runner's default TEMP is an 8.3 short path (C:\Users\RUNNER~1\...); the memory store resolves its
-        # folder to the long name, so the tests that compare backup paths need a temp folder without short names.
+        # On Windows the runner's default TEMP is an 8.3 short path (C:\Users\RUNNER~1\...); the memory store
+        # resolves its folder to the long name, so the tests that compare backup paths need a temp folder without
+        # short names. Setting TEMP/TMP to runner.temp keeps that behavior on Windows and is safe on Linux.
+        # -rs names every skipped test and its reason, --durations=15 the slowest: on each system a test that skips
+        # there, or one that got slow, shows in the log by name (the dots of -q alone do not say which).
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: python -B -m pytest tests -k "not live" -p no:cacheprovider -q
+        run: python -B -m pytest tests -k "not live" -p no:cacheprovider -q -rs --durations=15

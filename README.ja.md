@@ -15,7 +15,8 @@ Amikaは、声とテキストでリアルタイムにおしゃべりしてくれ
 [![GitHub](https://img.shields.io/badge/GitHub-zeekk0%2FOpenAmika-181717?logo=github)](https://github.com/zeekk0/OpenAmika)
 [![Release](https://img.shields.io/github/v/release/zeekk0/OpenAmika?logo=github&color=d8b4e2)](https://github.com/zeekk0/OpenAmika/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-43b581)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20(Linux%20untested)-0078D6?logo=windows&logoColor=white)](#必要なもの)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D6)](README.md#linux-ubuntu-and-arch)
+[![linux-check](https://github.com/zeekk0/OpenAmika/actions/workflows/linux-check.yml/badge.svg?branch=main)](https://github.com/zeekk0/OpenAmika/actions/workflows/linux-check.yml)
 [![Python 3.11 | 3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/release/python-3119/)
 
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-MekaHime%2FMekaHime__Amika-ffcc4d)](https://huggingface.co/MekaHime/MekaHime_Amika)
@@ -174,6 +175,8 @@ powershell -ExecutionPolicy Bypass -File scripts\update_once.ps1
 4. **STEP 4 — 新しいフォルダーでセットアップを実行**：インストールの STEP 4 と STEP 5 を新しいフォルダーで。2回目は速くなります。
 5. **STEP 5 — 新しいフォルダーから彼女を起動。** 名前と街をもう一度聞かれることがありますが、記憶はすべて残っています。彼女があなたを覚えているのを確かめてから、古いフォルダーを消してください。
 
+**アップデートで変わること。** 彼女のページは、このPCでは`localhost`と`127.0.0.1`で、Tailscaleでは`Tailscale_Serve_OpenAmika.bat`が設定するhttpsのTailscale Serve経由で開けます（`tailscale serve --http`で作った設定には応答しません）。自分のリバースプロキシやほかの名前で開くには、その名前を`OPENAMIKA_ALLOWED_HOSTS`に書きます（書き方は[speech/README.md](speech/README.md)）。彼女のDiscord・Telegramサービス（ポート5215）にPOSTする自作のスクリプトは、ヘッダー`X-Build-F-Action: messengers`とJSONの本文を送ります。ないと`403`か`415`が返ります（[docs/MESSENGERS.md](docs/MESSENGERS.md)）。Toolsページはヘルパーのキーを`__OPENAMIKA_KEEP_SECRET__`と表示し（保存してもキーは残ります）、診断用のzipには彼女が聞いたことと話したことが入りません。
+
 > 💖 Amikaのおかげで毎日が少しでも楽しくなったら、[GitHub](https://github.com/zeekk0/OpenAmika)で⭐をつけてもらえるとうれしいです。もっとたくさんの人が彼女に出会えます！ · プロジェクトへのご支援: https://www.mekahime.com/donate
 
 ## 必要なもの
@@ -187,7 +190,7 @@ powershell -ExecutionPolicy Bypass -File scripts\update_once.ps1
 
 彼女の耳・声・記憶・目は、いつもあなたのPCで動きます。考えて返事を書く部分、つまり言語モデルの動かし方は2通りあります。
 
-- **セミローカル（おすすめ）**：あなた自身のキーで[OpenRouter](https://openrouter.ai)を使います。ほとんどの場合はこちらのほうが良い選択です。彼女がテストされたモデルで動き、返事も速く、費用は月に数ドルだけです（1日30ターン話して約1.5ドル、100ターンで約5ドル）。
+- **セミローカル（おすすめ）**：あなた自身のキーで[OpenRouter](https://openrouter.ai)を使います。ほとんどの場合はこちらのほうが良い選択です。彼女がテストされたモデルで動き、返事も速く、費用は月に数ドルだけです（1日30ターン話して約1.5ドル、100ターンで約5ドル）。OpenRouterに送られるのは、あなたの言葉のテキスト、そのターンに必要な記憶、カメラの説明です。OpenRouterのプロバイダーがそれを保存したり学習に使ったりしてよいかは、OpenRouterアカウントの[プライバシー設定](https://openrouter.ai/settings/privacy)で決まります。モデルごとに決まったプロバイダーを1つだけ使うので、設定でそのプロバイダーを除外すると、Setup → Brainで別のモデルを選ぶまで、そのモデルの返事は失敗します。
 - **完全ローカル**：[Ollama](https://ollama.com)を使って、あなたのPCの上で動かします。**27B（パラメーター数270億）以上**のモデルを使ってください。フルで安定した体験には**70B以上**がおすすめです。27Bより小さいモデルは品質がかなり悪くなることがあり、彼女らしさが崩れたり、話したことを忘れたり、返事の形式が壊れたりします。また、ローカルのモデルでは返事が遅くなります。彼女の思考はすべてこのモデルが1つずつ順番に処理するため、話をさえぎった直後や、彼女が記憶を保存したり会話を振り返ったりしている間は、返事まで5〜50秒かかることがあります。
 
 ローカルのモデルには、彼女の耳・記憶・声が使う約6 GB（目も使うと約10 GB）とは別に、モデル自身のビデオメモリが必要です。`gemma3:27b`のような27Bのモデルで約19 GB、`qwen3:32b`のような32Bのモデルで約24 GB、`qwen2.5:72b`のような70Bのモデルでは約50 GBです。つまり、32 GBのカード（RTX 5090）1枚なら27Bのモデルと彼女の全機能が収まりますが（32Bのモデルは目をオフにした場合だけ）、24 GBのカードには収まりません。70Bのモデルを彼女と同じカードで動かせるのは、72〜96 GBのワークステーション向けカードだけです。それ以外の場合は、2台目のPCでOllamaを動かすか（Setupページでそのアドレスを指定できます）、セミローカルのままにしてください。どのモデルを使う場合も、彼女のプロンプトは中国語で書かれているので、中国語と日本語に対応したモデルを選んでください（たとえば`llama3.3:70b`はどちらにも対応していません）。切り替え方は[オプション機能](#オプション機能)にあります。
@@ -226,7 +229,7 @@ OpenAmikaフォルダーの`Start_OpenAmika.bat`をダブルクリックしま�
 | `Python 3.11 was not found` | Python 3.11をインストール（「Add python.exe to PATH」にチェック）し、新しいPowerShellウィンドウでセットアップをもう一度実行します。 |
 | `!! voice MekaHime_Amika  not downloaded: her license was not accepted` | `envs\brain\Scripts\python.exe scripts\setup_tts.py`をもう一度実行し、`yes`と入力します。 |
 | `!! voice MekaHime_Amika  Hugging Face refused the download (HTTP 401)` | 彼女のファイルがまだ公開されていないか、`HF_TOKEN`が正しくありません。[huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)の読み取りトークンを同じウィンドウで設定し（`$env:HF_TOKEN = "hf_..."`）、同じコマンドをもう一度実行します。 |
-| `download failed after 4 tries` または `Check the internet connection` | 同じコマンドをもう一度実行します。止まったところから続きます。お使いのネットワークからhuggingface.coにつながらない場合は、先に`$env:HF_ENDPOINT`にHugging Faceのミラーを設定してください。どのファイルも同じようにチェックされます。 |
+| `download failed after 4 tries` または `Check the internet connection` | 同じコマンドをもう一度実行します。止まったところから続きます。お使いのネットワークからhuggingface.coにつながらない場合は、先に`$env:HF_ENDPOINT`にHugging Faceのミラーを設定してください。どのファイルも、OpenAmikaが固定しているSHA-256と照合してチェックされます（`settings.json`でご自分で選んだモデルは例外で、固定されていません）。 |
 | `does not see the GPU (CUDA)` | NVIDIAのドライバーを更新して、セットアップをもう一度実行します。NVIDIAのカードがない場合は`powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1 --cpu`。 |
 | `The filename or extension is too long` | フォルダーのパスがWindowsには長すぎます。OpenAmikaを`C:\OpenAmika`のような短いフォルダーに移し、そこでセットアップを実行します。 |
 | `settings.json not found` | 先に`powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1`を実行します。 |
@@ -242,7 +245,7 @@ OpenAmikaフォルダーの`Start_OpenAmika.bat`をダブルクリックしま�
 | コンソールのbrainの行（またはSetupページの`brain start`）が赤い | その行に理由が出ます：ポートが使われている、環境が壊れている、モデルが入りきらない、キーがない。 |
 | Toolsページのヘルパーのカードが赤い、または彼女がHermesやnanoMuseにつながらないと言う | `envs\brain\Scripts\python.exe launch.py --check`を実行し、`agent`と`hermes key`の行を見てください。各メッセージの意味と直し方は[docs/TOOLS.md](docs/TOOLS.md#when-it-does-not-work)にあります。 |
 
-各パーツのログは`logs\`にあります。それでも解決しないときは、`envs\brain\Scripts\python.exe launch.py --diagnose`を実行してください。`logs\`にzipが1つでき（起動時のチェック、各ログの末尾、キーを除いた設定、バージョン、空きディスクとGPUメモリ）、それを添えて、[Discord](https://discord.gg/mekahime)で質問するか、[issue](https://github.com/zeekk0/OpenAmika/issues)を作成してください。AIコーディングエージェントを使う場合は、[README_IF_YOU_ARE_AI_AGENT.md](README_IF_YOU_ARE_AI_AGENT.md)を読ませてください。
+各パーツのログは`logs\`にあります。それでも解決しないときは、`envs\brain\Scripts\python.exe launch.py --diagnose`を実行してください。`logs\`にzipが1つでき（起動時のチェック、各ログの末尾、キーを除いた設定、バージョン、空きディスクとGPUメモリ）、それを添えて、[Discord](https://discord.gg/mekahime)で質問するか、[issue](https://github.com/zeekk0/OpenAmika/issues)を作成してください。zipには彼女が聞いたこと、彼女が話したこと、人から彼女に届いたメッセージは入りませんが、ログには名前・場所・フォルダーなどの個人的な情報が残っていることがあります。公開する前に中身を確認するか、非公開で送ってください。AIコーディングエージェントを使う場合は、[README_IF_YOU_ARE_AI_AGENT.md](README_IF_YOU_ARE_AI_AGENT.md)を読ませてください。
 
 ## オプション機能
 
@@ -250,7 +253,7 @@ OpenAmikaフォルダーの`Start_OpenAmika.bat`をダブルクリックしま�
 - **彼女のヘルパー**：Hermes AgentやnanoMuseが彼女の用事をこなし、舞台では紙人形が彼女の横に立ちます（[下記](#彼女のヘルパーhermesとnanomuse)）。ほかのMCPサーバーもToolsページで使えます（[docs/TOOLS.md](docs/TOOLS.md)）。
 - **スマートホーム**：彼女が切り替えられるZigbeeプラグ（[IoT/README.md](IoT/README.md)）。ToolsページでIoT安全に関する声明（[docs/IOT_DISCLAIMER.md](docs/IOT_DISCLAIMER.md)）を読んで同意するまでオフのままです。彼女は言語モデルで動いていて間違えることもあるので、暖房器具、錠、バルブなど、危険につながるものは絶対につながないでください。
 - **テキストで話す**：DiscordやTelegramから（[docs/MESSENGERS.md](docs/MESSENGERS.md)）。
-- **スマートフォンから**：`Tailscale_Serve_OpenAmika.bat`を使うと、[Tailscale](https://tailscale.com)経由で自分のデバイスから彼女にアクセスできます。
+- **スマートフォンから**：`Tailscale_Serve_OpenAmika.bat`を使うと、[Tailscale](https://tailscale.com)経由で自分のデバイスから彼女にアクセスできます（httpsのTailscale Serveです。自分で作ったhttpの設定には応答しません。彼女のポートのTailscale Funnelはオフのままにします。[speech/README.md](speech/README.md)を参照）。そのデバイスからは、ヘルパーの設定・テスト・起動はできません（このPCで行います）。彼女のページでできるほかのことはすべてでき、スマートホームの安全に関する声明への同意やヘルパーの依頼の承認もできます。どちらも、このPCで設定済みのヘルパーを起動することがあります。
 
 ## 彼女のヘルパー：HermesとnanoMuse
 

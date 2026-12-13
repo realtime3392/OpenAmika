@@ -949,6 +949,17 @@ no backup. While she is answering it answers 409; try again a moment later.
 | `POST /api/config` | save settings; bots start / stop / restart to match |
 | `POST /api/text {"text": "…"}` | a local text channel: her replies to one message, as JSON — handy for scripts and checks |
 
+Only programs on this PC may call it. A request that names any host but `localhost`, `127.0.0.1` or `[::1]` is
+refused (400), and so is one that carries an `Origin` header (403): a browser adds one to what a web page posts,
+and the Setup page goes through the speech gateway. Each POST also needs the header
+`X-Build-F-Action: messengers` and a JSON body (`Content-Type: application/json`), as the gateway sends them;
+without them it is refused (403, 415). From a script:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:5215/api/text" -ContentType "application/json" `
+  -Headers @{ "X-Build-F-Action" = "messengers" } -Body '{"text": "hi"}'
+```
+
 `AMIKA_MESSENGERS_PORT` changes the port (the gateway's `AMIKA_MESSENGERS_URL` must then match).
 Requires `discord.py` in the speech python for Discord (`pip install discord.py`); Telegram uses the Bot
 API over plain HTTPS, no library.

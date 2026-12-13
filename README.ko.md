@@ -13,7 +13,8 @@
 [![GitHub](https://img.shields.io/badge/GitHub-zeekk0%2FOpenAmika-181717?logo=github)](https://github.com/zeekk0/OpenAmika)
 [![Release](https://img.shields.io/github/v/release/zeekk0/OpenAmika?logo=github&color=d8b4e2)](https://github.com/zeekk0/OpenAmika/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-43b581)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20(Linux%20untested)-0078D6?logo=windows&logoColor=white)](#준비-사항)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D6)](README.md#linux-ubuntu-and-arch)
+[![linux-check](https://github.com/zeekk0/OpenAmika/actions/workflows/linux-check.yml/badge.svg?branch=main)](https://github.com/zeekk0/OpenAmika/actions/workflows/linux-check.yml)
 [![Python 3.11 | 3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/release/python-3119/)
 
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-MekaHime%2FMekaHime__Amika-ffcc4d)](https://huggingface.co/MekaHime/MekaHime_Amika)
@@ -198,6 +199,14 @@ powershell -ExecutionPolicy Bypass -File scripts\update_once.ps1
 5. **5단계 — 새 폴더에서 실행하세요.** 이름과 도시를 다시 물을 수 있지만 기억은 그대로 있습니다.
    나를 기억하는지 확인한 뒤 기존 폴더를 삭제하세요.
 
+**업데이트하면 달라지는 점.** 페이지는 이 PC에서는 `localhost`와 `127.0.0.1`로, Tailscale에서는
+`Tailscale_Serve_OpenAmika.bat`이 설정하는 https Tailscale Serve를 거쳐 열립니다(`tailscale serve --http`로 만든
+매핑에는 응답하지 않습니다). 직접 운영하는 리버스 프록시나 다른 이름으로 열려면 그 이름을 `OPENAMIKA_ALLOWED_HOSTS`에
+적으세요([speech/README.md](speech/README.md) 참고). Discord·Telegram 서비스(포트 5215)에 POST하는 직접 만든
+스크립트는 `X-Build-F-Action: messengers` 헤더와 JSON 본문을 보내야 하며, 없으면 `403` 또는 `415`가 돌아옵니다
+([docs/MESSENGERS.md](docs/MESSENGERS.md)). Tools 화면은 도우미의 키를 `__OPENAMIKA_KEEP_SECRET__`로 표시하고(저장해도
+키는 유지됩니다), 진단 ZIP에는 Amika가 들은 말과 한 말이 들어가지 않습니다.
+
 ## Amika 소개
 
 Amika는 음성과 텍스트로 실시간 대화하고, 여러분을 기억하며, 여러분의 도시에서 함께 살아가는 Live2D 소녀 캐릭터입니다.
@@ -276,6 +285,9 @@ Amika는 음성과 텍스트로 실시간 대화하고, 여러분을 기억하�
 
 Semi-Local에서는 입력한 말의 텍스트, 해당 대화에 필요한 기억, 카메라의 장면 설명이 OpenRouter로 전달됩니다.
 음성과 카메라 이미지는 내 PC에 남습니다. Fully Local에서 도우미를 사용하지 않으면 PC 밖으로 전송하지 않습니다.
+OpenRouter의 제공업체가 이 텍스트를 보관하거나 학습에 쓸 수 있는지는 OpenRouter 계정의
+[개인정보 설정](https://openrouter.ai/settings/privacy)에서 정합니다. 모델마다 정해진 제공업체 하나만 쓰므로, 설정에서
+그 제공업체를 제외하면 Setup → Brain에서 다른 모델을 고를 때까지 그 모델의 답변이 실패합니다.
 
 나중에 기억을 초기화하려면 Setup → Danger zone → **Wipe memory**를 선택하세요. 모든 대화와 사실을 잊으며,
 `memory_f\backups\`에 백업이 남습니다. 대화 중이면 몇 초간 기다린 뒤 현재 작업을 중단하는 **Force wipe**를
@@ -307,7 +319,7 @@ Normal, Rare, Off 중 선택할 수 있습니다.
 | 다운로드가 약 50 KB/s로 매우 느림 | 토큰이 없으면 Hugging Face가 다운로드 속도를 제한합니다. Ctrl+C로 중단하고 다시 실행한 뒤 [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)의 무료 Read 토큰을 입력하세요. 중단한 지점부터 이어받습니다. |
 | `!! voice MekaHime_Amika  not downloaded: her license was not accepted` | 라이선스를 읽고 동의한다면 `envs\brain\Scripts\python.exe scripts\setup_tts.py`를 다시 실행해 `yes`를 입력하세요. |
 | `!! voice MekaHime_Amika  Hugging Face refused the download (HTTP 401)` | 파일이 아직 공개되지 않았거나 `HF_TOKEN`이 잘못됐습니다. 같은 창에서 [huggingface.co/settings/tokens](https://huggingface.co/settings/tokens)의 읽기 토큰을 설정하고 다시 실행하세요(`$env:HF_TOKEN = "hf_..."`). |
-| `download failed after 4 tries` 또는 `Check the internet connection` | 같은 명령을 다시 실행하면 이어받습니다. huggingface.co에 접속할 수 없는 네트워크라면 먼저 `$env:HF_ENDPOINT`를 Hugging Face 미러 주소로 설정하세요. 모든 파일은 동일하게 검증합니다. |
+| `download failed after 4 tries` 또는 `Check the internet connection` | 같은 명령을 다시 실행하면 이어받습니다. huggingface.co에 접속할 수 없는 네트워크라면 먼저 `$env:HF_ENDPOINT`를 Hugging Face 미러 주소로 설정하세요. 모든 파일은 OpenAmika가 고정해 둔 SHA-256과 대조해 검증합니다(`settings.json`에서 직접 고른 모델은 예외로, 고정되어 있지 않습니다). |
 | `does not see the GPU (CUDA)` | NVIDIA 드라이버를 업데이트하고 다시 설치하세요. NVIDIA 카드가 없으면 `powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1 --cpu`를 사용하세요. |
 | `The filename or extension is too long` | Windows 경로가 너무 깁니다. `C:\OpenAmika`처럼 짧은 경로로 옮긴 뒤 다시 설치하세요. |
 | `settings.json not found` | 먼저 `powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1`을 실행하세요. |
@@ -330,7 +342,9 @@ Normal, Rare, Off 중 선택할 수 있습니다.
 각 구성 요소는 `logs\`에 로그를 기록합니다. 그 밖의 문제는 `envs\brain\Scripts\python.exe launch.py --diagnose`로
 진단하세요. 시작 점검, 각 로그의 끝부분, 키를 제외한 설정, 버전, 디스크·VRAM 여유 공간을 담은 ZIP 하나를 `logs\`에
 생성합니다. [Discord](https://discord.gg/mekahime)나 [GitHub 이슈](https://github.com/zeekk0/OpenAmika/issues)에
-문의할 때 첨부하세요. AI 코딩 에이전트를 사용한다면 [README_IF_YOU_ARE_AI_AGENT.md](README_IF_YOU_ARE_AI_AGENT.md)를 알려주세요.
+문의할 때 첨부하세요. ZIP에는 Amika가 들은 말과 한 말, 사람들이 Amika에게 보낸 메시지가 빠지지만, 로그에는 여전히
+이름·장소·폴더 같은 개인 정보가 남을 수 있습니다. 공개적으로 올리기 전에 내용을 확인하거나 비공개로 보내세요.
+AI 코딩 에이전트를 사용한다면 [README_IF_YOU_ARE_AI_AGENT.md](README_IF_YOU_ARE_AI_AGENT.md)를 알려주세요.
 
 ## 선택 기능
 
@@ -347,7 +361,11 @@ Normal, Rare, Off 중 선택할 수 있습니다.
   꺼져 있습니다. 언어 모델은 실수할 수 있으므로 히터·잠금장치·밸브 등 위험한 장치를 연결하지 마세요.
 - **메신저:** Discord나 Telegram에서 텍스트로 대화할 수 있습니다. [docs/MESSENGERS.md](docs/MESSENGERS.md)를 참고하세요.
   Discord 봇은 자신의 서버에서 실행하며, DM을 보내기 전에 사용자와 봇이 같은 서버에 있어야 합니다.
-- **휴대전화:** `Tailscale_Serve_OpenAmika.bat`로 [Tailscale](https://tailscale.com)에 연결된 자신의 기기에서 접속할 수 있습니다.
+- **휴대전화:** `Tailscale_Serve_OpenAmika.bat`로 [Tailscale](https://tailscale.com)에 연결된 자신의 기기에서 접속할 수 있습니다
+  (https Tailscale Serve입니다. 직접 만든 일반 http 매핑에는 응답하지 않으며, Amika의 포트에는 Tailscale Funnel을
+  꺼 두세요. [speech/README.md](speech/README.md) 참고). 그 기기에서는 도우미를 설정·테스트·시작할 수 없습니다(이
+  PC에서 하세요). 그 밖에 페이지에서 할 수 있는 일은 모두 할 수 있으며, 스마트 홈 안전 고지 동의와 도우미 요청 승인도
+  포함됩니다. 두 가지 모두 이 PC에 이미 설정된 도우미를 시작할 수 있습니다.
 - **데스크톱 펫:** 다른 창 위에 Amika만 표시할 수 있습니다. Use 화면의 **Desktop pet**을 누르세요.
   [아래 안내](#데스크톱-펫-모드)를 참고하세요.
 

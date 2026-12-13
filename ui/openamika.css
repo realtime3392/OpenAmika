@@ -1,7 +1,10 @@
 /* OpenAmika UI — MekaHime design language (mekahime.com), app edition.
    Dark-only by design: the reference site ships no light mode. */
 
-@import url("https://fonts.googleapis.com/css2?family=Fraunces:ital,opsz,wght@0,9..144,500;1,9..144,500&family=Noto+Serif+JP:wght@400;600&family=Rajdhani:wght@300;400;500;600;700&display=swap");
+/* The fonts ship with her pages (ui/fonts/, SIL Open Font License): no page asks another site for them. */
+@import url("fonts/fraunces/fraunces.css");
+@import url("fonts/noto-serif-jp/noto-serif-jp.css");
+@import url("fonts/rajdhani/rajdhani.css");
 
 :root {
   --bg: #1a0d18;

@@ -341,9 +341,54 @@ class OllamaShapeTests(BridgeCase):
     def test_a_web_page_cannot_use_it(self):
         refused = self.get("/api/tags", Origin="https://example.com")
         self.assertEqual((refused.status_code, refused.json()["error"]), (403, "Requests from web pages are refused"))
-        renamed = self.get("/api/tags", Host="rebound.example.com")
-        self.assertEqual(renamed.status_code, 403)
+        renamed = self.get("/api/tags", Host="its-own-name.example.com")
+        self.assertEqual((renamed.status_code, renamed.json()["error"]), (400, "This bridge listens on this machine only"))
         self.assertEqual(self.get("/api/tags", Host="localhost:11435").status_code, 200)
+
+    def test_listening_here_only_a_name_of_this_machine_is_answered(self):
+        port = self.bridge.server_address[1]
+        for host in ("localhost:%d" % port, "LocalHost:%d" % port, "127.0.0.1:%d" % port, "127.0.0.1", "[::1]:%d" % port):
+            self.assertEqual(self.get("/api/tags", Host=host).status_code, 200, host)
+        # a page that makes its own name lead to 127.0.0.1 (DNS rebinding) sends that name, a trailing dot included
+        for host in ("its-own-name.example.com:%d" % port, "127.0.0.1.nip.io:%d" % port, "localhost.:%d" % port, "[::1"):
+            self.assertEqual(self.get("/api/tags", Host=host).status_code, 400, host)
+        chat = requests.post(self.url + "/api/chat", headers={"Host": "its-own-name.example.com:%d" % port}, timeout=5,
+                             json={"model": MODEL, "messages": [{"role": "user", "content": "u"}]})
+        self.assertEqual(chat.status_code, 400)
+        self.assertEqual(self.model_server.asked, [])           # nothing reached the model server
+        nameless = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            nameless.putrequest("GET", "/api/tags", skip_host=True)
+            nameless.endheaders()
+            self.assertEqual(nameless.getresponse().status, 400)    # no Host at all
+        finally:
+            nameless.close()
+
+    def test_opened_to_the_network_it_answers_other_machines_but_still_no_web_page(self):
+        self.bridge.loopback_only = False       # what make_server decides for --listen 0.0.0.0:11435 (next test)
+        for host in ("192.168.1.20:11435", "spark-1a2b.local:11435", "gb10:11435"):
+            self.assertEqual(self.get("/api/tags", Host=host).status_code, 200, host)
+        refused = self.get("/api/tags", Host="192.168.1.20:11435", Origin="http://192.168.1.20:11435")
+        self.assertEqual(refused.status_code, 403)
+
+    def test_only_a_loopback_address_counts_as_listening_here(self):
+        class Unbound:                          # make_server's decision, without opening a socket to the network
+            def __init__(self, address, handler):
+                self.server_address = address
+
+        with mock.patch.object(bridge, "Server", Unbound):
+            for listen, here in (("127.0.0.1:11435", True), (":11435", True), ("0.0.0.0:11435", False),
+                                 ("192.168.1.20:11435", False)):
+                self.assertEqual(bridge.make_server(self.model_server.url, listen).loopback_only, here, listen)
+
+    def test_no_answer_carries_a_cors_header(self):
+        preflight = requests.options(self.url + "/api/chat", timeout=5, headers={
+            "Origin": "https://example.com", "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type"})
+        self.assertEqual(preflight.status_code, 501)            # no preflight is approved: a page's JSON POST never goes
+        for answer in (preflight, self.get("/api/tags"), self.get("/api/tags", Origin="https://example.com"),
+                       self.get("/api/tags", Host="its-own-name.example.com")):
+            self.assertEqual([name for name in answer.headers if name.lower().startswith("access-control-")], [])
 
     def test_what_it_does_not_answer_says_so(self):
         for path in ("/api/pull", "/api/generate", "/v1/models"):

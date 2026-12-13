@@ -1,7 +1,9 @@
 * text=auto
 *.bat text eol=crlf
 *.ps1 text eol=crlf
+*.sh text eol=lf
 *.png binary
 *.webp binary
 *.jpg binary
+*.woff2 binary
 *.min.js -diff

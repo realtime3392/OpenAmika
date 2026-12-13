@@ -69,6 +69,7 @@ import json
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -357,7 +358,8 @@ def fetch(url: str, dest: Path, size: Optional[int], sha: Optional[str], ver: Op
 
     Network errors, timeouts, short reads and HTTP 408/425/429/5xx are retried, up to `retries` tries in all, each
     resuming the .part file. A mismatch is not retried: a file that does not have its pinned size (the server
-    announces another size, or more bytes arrive) or whose complete download has the wrong SHA-256 is deleted and
+    announces another size, or more bytes arrive than it has: reading stops there, so a server that announces no size
+    cannot fill the disk) or whose complete download has the wrong SHA-256 is deleted and
     raises IntegrityError at once, since the same address would serve the same wrong file again. The one exception
     is a download that continued a .part left by an earlier run, which may have been stale: it gets one fresh start.
     resume=False (for a file whose bytes may change between requests: a release listing, an archive GitHub builds
@@ -401,11 +403,16 @@ def fetch(url: str, dest: Path, size: Optional[int], sha: Optional[str], ver: Op
                     done = done_last = have
                     if have:
                         log(f"  {dest.name}: continuing at {have / 1e6:,.0f} MB (an earlier run stopped there)")
-                    hinted = False
+                    hinted = over = False
                     with open(part, "ab" if have else "wb") as f:
                         while True:
                             block = r.read(1 << 20)
                             if not block:
+                                break
+                            if size and done + len(block) > size:
+                                # more than the pinned file has, from a server that announced no size (or another
+                                # one): it is not the pinned file, and reading on could fill the disk
+                                over = True
                                 break
                             f.write(block)
                             done += len(block)
@@ -419,6 +426,10 @@ def fetch(url: str, dest: Path, size: Optional[int], sha: Optional[str], ver: Op
                                              "it continues here)")
                                 log("  " + line)
                                 t_last, done_last = time.time(), done
+                    if over:
+                        part.unlink(missing_ok=True)
+                        raise IntegrityError(f"{dest.name}: {url} sends more than the {size:,} bytes the pinned file "
+                                             "has. The file at that address is not the pinned one.")
             got_size = part.stat().st_size
             if size and got_size < size:         # the connection ended early: retried, resuming
                 raise SetupError(f"{dest.name}: got {got_size:,} of {size:,} bytes")
@@ -522,8 +533,7 @@ def find_base_python(explicit: Optional[str]) -> tuple[list[str], tuple[int, int
         return c, v
     raise SetupError(f"the voice engine needs Python {PY_RANGE} (3.11 recommended): scipy, onnxruntime and matplotlib at "
                      "the pinned versions need 3.11+, and upstream pins numpy<2, which has no wheels for 3.13+. Install "
-                     "Python 3.11 (python.org; Debian/Ubuntu: python3.11 and python3.11-venv) and re-run, or pass "
-                     "--python <path>.")
+                     "Python 3.11 (python.org) and re-run, or pass --python <path>." + venv_hint(None))
 
 
 def venv_python(engine: Path) -> Path:
@@ -535,6 +545,22 @@ def pip_works(vpy: Path) -> bool:
         return subprocess.run([str(vpy), "-m", "pip", "--version"], capture_output=True, timeout=120).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+
+
+def venv_hint(version: Optional[tuple[int, int, int]]) -> str:
+    if not IS_LINUX:
+        return ""
+    minor = ".".join(map(str, (version or PY_TESTED)[:2]))
+    return (f" (Debian/Ubuntu: sudo apt install python{minor} python{minor}-venv where available; "
+            f"Arch: sudo pacman -S uv; then uv python install {minor} and pass its path with --python)")
+
+
+def create_venv(base: list[str], folder: Path, clear: bool) -> None:
+    try:
+        run(base + ["-m", "venv", *(["--clear"] if clear else []), str(folder)])
+    except SetupError as error:
+        hint = venv_hint(py_version(base)) if IS_LINUX else ""
+        raise SetupError(f"{error}{hint}") from error
 
 
 def ensure_venv(engine: Path, explicit_python: Optional[str]) -> Path:
@@ -556,14 +582,9 @@ def ensure_venv(engine: Path, explicit_python: Optional[str]) -> Path:
         clear = True
     base, v = find_base_python(explicit_python)
     log(f"creating {venv} with Python {'.'.join(map(str, v))} ({' '.join(base)})")
-    try:
-        run(base + ["-m", "venv", *(["--clear"] if clear else []), str(venv)])
-    except SetupError as e:
-        hint = f" (Debian/Ubuntu: sudo apt install python{v[0]}.{v[1]}-venv)" if IS_LINUX else ""
-        raise SetupError(f"{e}{hint}") from e
+    create_venv(base, venv, clear)
     if not pip_works(vpy):
-        raise SetupError(f"{venv} was created without pip" +
-                         (f" (Debian/Ubuntu: sudo apt install python{v[0]}.{v[1]}-venv)" if IS_LINUX else ""))
+        raise SetupError(f"{venv} was created without pip" + venv_hint(v))
     run([str(vpy), "-m", "pip", "install", "--disable-pip-version-check", "-q", "-U", "pip", "wheel"])
     row("OK ", "venv", f"{vpy} (Python {'.'.join(map(str, v))}, {'created again' if clear else 'created'})")
     return vpy
@@ -679,15 +700,28 @@ def ensure_torch(vpy: Path, device: str, reinstall: bool) -> Path:
     return cons
 
 
+def requirements_digest(req: Path, cons: Path) -> str:
+    return hashlib.sha256(req.read_bytes() + cons.read_bytes()).hexdigest()
+
+
 def ensure_requirements(vpy: Path, engine: Path, cons: Path, reinstall: bool) -> None:
     req = engine / "requirements-tts.txt"
     stamp = vpy.parent.parent / "openamika-requirements.sha256"
-    digest = hashlib.sha256(req.read_bytes() + cons.read_bytes()).hexdigest()
+    digest = requirements_digest(req, cons)
     if not reinstall and stamp.is_file() and stamp.read_text().strip() == digest:
         row("OK ", "packages", f"{req.name} (unchanged since last install)")
         return
     log(f"installing {req.name} (the torch pair stays pinned by {cons.name})")
-    pip(vpy, "-r", str(req), "-c", str(cons))
+    try:
+        pip(vpy, "-r", str(req), "-c", str(cons))
+    except SetupError as error:
+        if not IS_LINUX:
+            raise
+        version = py_version([str(vpy)]) or (*PY_TESTED, 0)
+        minor = ".".join(map(str, version[:2]))
+        raise SetupError(f"{error}\nIf python_mecab_ko or another dependency needs to build from source, install "
+                         f"the build tools (Debian/Ubuntu: sudo apt install build-essential python{minor}-dev "
+                         "for distro Python; Arch: sudo pacman -S base-devel) and run this again.") from error
     stamp.write_text(digest, encoding="utf-8")
     row("OK ", "packages", f"{req.name} (installed)")
 
@@ -943,7 +977,8 @@ def ffmpeg_info(exe: str) -> Optional[str]:
         v = subprocess.run([exe, "-version"], capture_output=True, text=True, timeout=30, errors="replace")
         if p.returncode == 0 and v.returncode == 0:
             first = v.stdout.splitlines()[0] if v.stdout else "ffmpeg"
-            return first + ("" if "libopus" in p.stdout else "  (WARNING: no libopus encoder)")
+            opus = any("libopus" in line.split()[:2] for line in p.stdout.splitlines())
+            return first + ("" if opus else "  (WARNING: no libopus encoder)")
     except (OSError, subprocess.TimeoutExpired):
         pass
     return None
@@ -1016,17 +1051,25 @@ def download_ffmpeg(engine: Path, dest: Path, ver: Verified) -> Path:
 def ensure_ffmpeg(engine: Path, ver: Verified, keep: bool) -> None:
     dest = engine / "ffmpeg"
     exe = dest / ("ffmpeg.exe" if IS_WIN else "ffmpeg")
-    if exe.is_file() and (info := ffmpeg_info(str(exe))):
+    if exe.is_file() and (info := ffmpeg_info(str(exe))) and "WARNING" not in info:
         row("OK ", "ffmpeg", f"{exe} ({info.split(' Copyright')[0]})")
         return
     system = shutil.which("ffmpeg")
     if not IS_WIN and system and (info := ffmpeg_info(system)) and "WARNING" not in info:
+        if exe.is_file():
+            raise SetupError(f"{exe} cannot encode Opus and takes precedence over {system}. "
+                             "Move the bundled executable aside and run this script again to use system ffmpeg")
         row("OK ", "ffmpeg", f"{system} (system; {info.split(' Copyright')[0]})")
         return
-    if not (IS_WIN or (sys.platform.startswith("linux") and platform.machine() in ("x86_64", "AMD64"))):
+    if not (IS_WIN or (IS_LINUX and platform.machine() in ("x86_64", "AMD64"))):
         hint = "brew install ffmpeg" if IS_MAC else "install ffmpeg with your package manager"
+        if IS_LINUX:
+            hint = "Debian/Ubuntu: sudo apt install ffmpeg; Arch: sudo pacman -S ffmpeg"
         row("-- ", "ffmpeg", f"not found: {hint} (only needed for Opus; WAV output works without it)")
         return
+    probe = dest / ("ffprobe.exe" if IS_WIN else "ffprobe")
+    if dest.is_symlink() or exe.is_symlink() or probe.is_symlink():
+        raise SetupError(f"{dest} contains symlinks; install ffmpeg with your package manager or move the links aside")
     dest.mkdir(parents=True, exist_ok=True)
     try:
         arc = download_ffmpeg(engine, dest, ver)
@@ -1037,8 +1080,8 @@ def ensure_ffmpeg(engine: Path, ver: Verified, keep: bool) -> None:
     if not keep:
         arc.unlink(missing_ok=True)
     info = ffmpeg_info(str(exe))
-    if not info:
-        raise SetupError(f"{exe} does not run")
+    if not info or "WARNING" in info:
+        raise SetupError(f"{exe} was extracted but cannot encode Opus")
     row("OK ", "ffmpeg", f"{exe} ({info.split(' Copyright')[0]}, downloaded)")
 
 
@@ -1087,10 +1130,26 @@ def split_assets(files: dict) -> tuple[dict, dict]:
             model_files(files, AVATAR_PATH))
 
 
+def hf_home() -> str:
+    """The Hugging Face home folder, found the way huggingface_hub finds it: HF_HOME, else "huggingface" in
+    $XDG_CACHE_HOME, else ~/.cache/huggingface; ~ and environment variables in it are expanded, as there (a variable
+    set to nothing counts as not set). `hf auth login` keeps its token in it, and its "hub" folder is the cache the
+    models are in (scripts/setup_core.py hub_cache)."""
+    home = os.environ.get("HF_HOME") or os.path.join(
+        os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache"), "huggingface")
+    return os.path.expandvars(os.path.expanduser(home))
+
+
+def hf_token_file() -> Path:
+    """Where `hf auth login` keeps the token: HF_TOKEN_PATH, else "token" in the Hugging Face home (hf_home)."""
+    return Path(os.environ.get("HF_TOKEN_PATH") or os.path.join(hf_home(), "token"))
+
+
 def hf_token(explicit: Optional[str]) -> tuple[Optional[str], str]:
     """(token, where it came from) for her repository, or (None, ""): --hf-token, HF_TOKEN (or the older
-    HUGGING_FACE_HUB_TOKEN), else the file `hf auth login` saves (HF_TOKEN_PATH, or "token" in HF_HOME, by default
-    ~/.cache/huggingface), unless HF_HUB_DISABLE_IMPLICIT_TOKEN is set. Only needed while the repository is private.
+    HUGGING_FACE_HUB_TOKEN), else the file `hf auth login` saves (hf_token_file: HF_TOKEN_PATH, or "token" in HF_HOME,
+    by default ~/.cache/huggingface, or $XDG_CACHE_HOME/huggingface where that is set), unless
+    HF_HUB_DISABLE_IMPLICIT_TOKEN is set. Only needed while the repository is private.
     It is sent to huggingface.co only (never to the CDN it redirects to, nor to a mirror HF_ENDPOINT names: see
     token_goes_to) and is never printed or written."""
     if explicit and explicit.strip():
@@ -1100,9 +1159,8 @@ def hf_token(explicit: Optional[str]) -> tuple[Optional[str], str]:
             return os.environ[var].strip(), var
     if os.environ.get("HF_HUB_DISABLE_IMPLICIT_TOKEN", "").strip().lower() in ("1", "true", "yes", "on"):
         return None, ""
-    home = os.environ.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
     try:
-        saved = Path(os.environ.get("HF_TOKEN_PATH") or os.path.join(home, "token")).read_text(encoding="utf-8").strip()
+        saved = hf_token_file().read_text(encoding="utf-8").strip()
     except OSError:
         return None, ""
     return (saved, "`hf auth login`") if saved else (None, "")
@@ -1732,16 +1790,19 @@ def check_launcher(engine: Path) -> None:
     """OpenAmika's launcher starts this server from settings.json "services.tts" and sends tts_character (the voice
     adapter: config/voice_map.json "voice") as character_id. Report whether they point here; never edits them."""
     settings = ROOT / "settings.json"
-    block = {"enabled": True, "command": [str(venv_python(engine).relative_to(ROOT)) if engine.is_relative_to(ROOT)
-                                         else str(venv_python(engine)), "main.py", "--port", "8002", "--host", "127.0.0.1"],
+    expected = venv_python(engine)
+    block = {"enabled": True, "command": [str(expected.relative_to(ROOT) if engine.is_relative_to(ROOT) else expected),
+                                         "main.py", "--port", "8002", "--host", "127.0.0.1"],
              "cwd": str(engine.relative_to(ROOT)) if engine.is_relative_to(ROOT) else str(engine),
              "health": "http://127.0.0.1:8002/ping", "timeout_s": 240}
     hint = (f'settings.json needs  "tts_character": "{VOICE_ID}"  and  "services": {{"tts": '
             f'{json.dumps(block)}}}  (settings.example.json has both)')
     if not settings.is_file():
-        row("-- ", "launcher", "settings.json not found yet: the core setup (powershell -ExecutionPolicy Bypass -File "
-            "scripts\\setup_windows.ps1) creates it, or copy settings.example.json to settings.json; its \"services.tts\" "
-            "block starts this server on port 8002")
+        setup = "powershell -ExecutionPolicy Bypass -File scripts\\setup_windows.ps1" if IS_WIN else "python3.11 scripts/setup_core.py"
+        if IS_LINUX:
+            setup = "./scripts/setup_linux.sh"
+        row("-- ", "launcher", f"settings.json not found yet: the core setup ({setup}) creates it with the "
+            "\"services.tts\" block that starts this server on port 8002")
         return
     try:
         cfg = json.loads(settings.read_text(encoding="utf-8-sig"))
@@ -1758,7 +1819,8 @@ def check_launcher(engine: Path) -> None:
     problems = []
     if not tts or tts.get("enabled", True) is False:
         problems.append("services.tts is missing or disabled")
-    elif exe is None or exe.resolve() != venv_python(engine).resolve() or "main.py" not in cmd or cwd.resolve() != engine.resolve():
+    elif (exe is None or exe.parent.resolve() != expected.parent.resolve() or exe.resolve() != expected.resolve()
+          or "main.py" not in cmd or cwd.resolve() != engine.resolve()):
         problems.append(f"services.tts runs {' '.join(cmd) or 'nothing'} in {cwd}, not this server")
     if cfg.get("tts_character") != VOICE_ID:
         problems.append(f"tts_character is {cfg.get('tts_character')!r}, not {VOICE_ID!r}")
@@ -1807,6 +1869,13 @@ def verify_engine(engine: Path, ver: Verified) -> None:
     vpy = venv_python(engine)
     if not vpy.is_file():
         problems.append(f"{vpy.relative_to(engine)} is missing")
+    else:
+        req = SOURCE_ENGINE / "requirements-tts.txt"
+        cons = vpy.parent.parent / "openamika-constraints.txt"
+        stamp = vpy.parent.parent / "openamika-requirements.sha256"
+        if not (cons.is_file() and stamp.is_file() and stamp.read_text(encoding="utf-8").strip() ==
+                requirements_digest(req, cons)):
+            problems.append(f"{req.name} has changed or has not been installed")
     gsv = engine / "GPT-SoVITS"
     try:
         check_tts_py(gsv)
@@ -2041,9 +2110,11 @@ def main(argv: Optional[list[str]] = None) -> int:
               "opens at http://localhost:53000)")
         print(f"Check everything first, without starting anything:  {check}")
     else:
-        print(f"Done. Next:  {check}   then   <brain python> launch.py")
+        start = "./start_openamika.sh" if IS_LINUX else "<brain python> launch.py"
+        print(f"Done. Next:  {check}   then   {start}")
     if not bad and not args.verify and not args.assets_only:
-        print(f"Run the voice server alone:  {venv_python(engine)} {engine / 'main.py'} --port 8002")
+        command = [str(venv_python(engine)), str(engine / "main.py"), "--port", "8002"]
+        print("Run the voice server alone:  " + (subprocess.list2cmdline(command) if IS_WIN else shlex.join(command)))
     return rc or (1 if bad else 0)
 
 

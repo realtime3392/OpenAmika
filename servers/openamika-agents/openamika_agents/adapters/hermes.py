@@ -38,7 +38,7 @@ import httpx
 
 from ..jobs import Job, spawn
 from ..sse import iter_sse
-from .base import Adapter, first_text, probe
+from .base import Adapter, first_text, probe, shown_url
 
 TERMINAL_STATUS = {"completed": "done", "failed": "failed", "cancelled": "stopped",
                    "interrupted": "failed", "unknown": "failed"}
@@ -236,6 +236,11 @@ class HermesAdapter(Adapter):
         headers.update(extra)
         return headers
 
+    def _said(self, error: Exception) -> str:
+        """An error's text for a job's step and events, with HERMES_URL named by shown_url: the brain shows jobs on
+        the Tools page and in her prompt, and a user name, password or path written into the address stays out."""
+        return str(error).replace(self.base, shown_url(self.base))
+
     def _post(self, path: str, body: dict) -> dict:
         response = self.client.post(self.base + path, json=body, headers=self._headers())
         return _checked(response, "POST", path)
@@ -249,7 +254,7 @@ class HermesAdapter(Adapter):
         """GET /health says whether `hermes gateway` is up at all (no auth); GET /health/detailed with our
         bearer key says whether the key is accepted. Anything else the authed probe answers still means
         the agent is up."""
-        base = {"url": self.base, "version": None}
+        base = {"url": shown_url(self.base), "version": None}       # never the full HERMES_URL (see shown_url)
         reason, got = probe(self.client, f"{self.base}/health")
         if reason != "ok":
             hint = (" — is `hermes gateway` running, with an API_SERVER_KEY of 16 or more characters in its .env? "
@@ -272,7 +277,7 @@ class HermesAdapter(Adapter):
             return {"ok": False, "reason": "refused", **base,
                     "detail": f"{label} is running but refused the last task ({refusal['detail']}); "
                               f"check the Hermes gateway and HERMES_SESSION — a task it accepts clears this"}
-        doc = {"ok": True, "reason": "ok", "detail": f"{label} online at {self.base}", **base}
+        doc = {"ok": True, "reason": "ok", "detail": f"{label} online at {base['url']}", **base}
         if self.session_note:
             doc["note"] = self.session_note
         return doc
@@ -328,7 +333,8 @@ class HermesAdapter(Adapter):
             with self.client.stream("GET", f"{self.base}/v1/runs/{run_id}/events",
                                     headers=self._headers(Accept="text/event-stream"),
                                     timeout=httpx.Timeout(30.0, read=None)) as response:
-                response.raise_for_status()
+                if response.is_error:       # by path, not httpx's raise_for_status: its message has the full URL
+                    raise HermesHTTPError("GET", f"/v1/runs/{run_id}/events", response.status_code, None, "")
                 for name, data in iter_sse(response.iter_lines()):
                     if self._event(job, run_id, name, data):
                         terminal = True
@@ -336,7 +342,7 @@ class HermesAdapter(Adapter):
                     if time.time() > deadline or job.handle.get("run_id") != run_id:
                         break
         except Exception as error:
-            job.note(f"event stream closed: {str(error)[:120]}")
+            job.note(f"event stream closed: {self._said(error)[:120]}")
         if not terminal and job.handle.get("run_id") == run_id:
             self._poll(job, run_id, deadline)
 
@@ -478,7 +484,7 @@ class HermesAdapter(Adapter):
             try:
                 self._post(f"/v1/runs/{run_id}/stop", {})
             except Exception as error:
-                job.note(f"stop failed: {str(error)[:120]}")
+                job.note(f"stop failed: {self._said(error)[:120]}")
                 raise
             job.note("stop requested")
             return "stopping"

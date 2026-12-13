@@ -313,6 +313,72 @@ def test_health_reports_an_agent_that_is_not_running():
     assert doc["ok"] is False and doc["reason"] == "unreachable" and "nanomuse serve" in doc["detail"]
 
 
+def test_an_agents_address_is_named_by_scheme_host_and_port_only(hermes, nanomuse):
+    """The brain shows the health answer (and a job's error) on the Tools page: what may be written into HERMES_URL or
+    NANOMUSE_URL besides the address (a user name and password, a path, a query) never comes back in it."""
+    import socket
+    from openamika_agents.adapters.base import shown_url
+    from openamika_agents.server import build_server
+
+    assert shown_url("http://user:pw@127.0.0.1:8642/v1?token=x#y") == "http://127.0.0.1:8642"
+    assert shown_url("https://[::1]:9/x") == "https://[::1]:9" and shown_url("http://Agent.Example/p") == "http://agent.example"
+    for odd in ("", "not an address", "http://[::1", "http://host:notaport/"):
+        assert shown_url(odd) == "its configured address", odd
+    port = hermes.base.rsplit(":", 1)[1]
+    assert HermesAdapter(base_url=hermes.base, api_key=KEY).health()["detail"] == f"Hermes fake online at http://127.0.0.1:{port}"
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    closed = sock.getsockname()[1]
+    sock.close()
+    extra = "user:PLANTED-password@127.0.0.1:{}/PLANTED-path?key=PLANTED-query"
+    answers = [HermesAdapter(base_url="http://" + extra.format(closed), api_key=KEY).health(),
+               NanomuseAdapter(base_url="http://" + extra.format(closed), token=KEY).health(),
+               HermesAdapter(base_url="http://" + extra.format(port), api_key=KEY).health(),
+               NanomuseAdapter(base_url="http://user:PLANTED-password@" + nanomuse.base[len("http://"):], token="wrong").health()]
+    for doc in answers:
+        assert "PLANTED" not in json.dumps(doc) and doc["url"].startswith("http://127.0.0.1:"), doc
+    assert answers[0]["detail"].startswith(f"Hermes: nothing answers at http://127.0.0.1:{closed} (")
+    with pytest.raises(Exception) as refused:                        # a job's error: nanoMuse refused the token
+        NanomuseAdapter(base_url="http://user:PLANTED-password@" + nanomuse.base[len("http://"):], token="wrong")._get("/api/threads")
+    assert "PLANTED" not in str(refused.value) and "HTTP 401" in str(refused.value)
+
+    class Raising(HermesAdapter):
+        def health(self):
+            raise RuntimeError(f"cannot read {self.base}/health")
+    server = build_server(Raising(base_url="http://" + extra.format(closed)))
+    doc = json.loads(server._tool_manager.get_tool("health").fn())
+    assert doc["detail"] == f"RuntimeError: cannot read http://127.0.0.1:{closed}/health"
+
+    # a job's step and events: Hermes refuses the run's event stream, and the job goes on by polling
+    import httpx
+
+    def refusing_events(request):
+        if request.url.path.endswith("/v1/runs"):
+            return httpx.Response(200, json={"run_id": "r1"})
+        if request.url.path.endswith("/events"):
+            return httpx.Response(401, json={"error": "no"})
+        return httpx.Response(200, json={"status": "failed", "error": "it stopped"})
+    written = "http://user:PLANTED-password@127.0.0.1:8642/PLANTED-path"
+    adapter = HermesAdapter(base_url=written, api_key=KEY, timeout_s=5, poll_s=0.05,
+                            client=httpx.Client(transport=httpx.MockTransport(refusing_events)))
+    job = Job("hermes", "a task")
+    adapter.run(job)
+    snapshot = json.dumps(job.snapshot())
+    assert "PLANTED" not in snapshot and "user:" not in snapshot, snapshot
+    assert "event stream closed: Hermes refused GET /v1/runs/r1/events: HTTP 401" in snapshot and job.state == "failed"
+
+    class FailingStop(httpx.BaseTransport):
+        def handle_request(self, request):
+            raise httpx.ConnectError(f"cannot reach {request.url}")
+    stopper = HermesAdapter(base_url=written, api_key=KEY,
+                            client=httpx.Client(transport=FailingStop()))
+    job = Job("hermes", "a task")
+    job.handle["run_id"] = "r2"
+    with pytest.raises(httpx.ConnectError):
+        stopper.stop(job)
+    assert "PLANTED" not in json.dumps(job.snapshot()) and "stop failed: cannot reach http://127.0.0.1:8642/v1" in json.dumps(job.snapshot())
+
+
 def test_nanomuse_token_file_is_read_lazily(nanomuse, tmp_path, monkeypatch):
     token_file = tmp_path / "server_token"                 # does not exist yet: the server writes it on its first start
     monkeypatch.delenv("NANOMUSE_TOKEN", raising=False)

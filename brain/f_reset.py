@@ -277,19 +277,30 @@ def install_reset(g, memory, meter, worker_lock, work_requested):
 CONTEXT_FILES=('conversations.json','consolidated.json','thinking_log.json')
 
 
+def embedding_model(cfg):
+    """The embedding model her memory's vectors come from, picked from config/build_f.json the way the brain picks it
+    (brain/f_bridge.py install): embedding_model when set, else bge-m3-d768 for the local embedder (embedding_provider
+    local, what the setup installs), else Google's gemini-embedding-2. The memory store refuses a profile whose
+    vectors came from another model, so the wipe on disk has to open it with this one."""
+    provider=str(cfg.get('embedding_provider','gemini') or 'gemini').lower()
+    return cfg.get('embedding_model') or ('bge-m3-d768' if provider=='local' else 'gemini-embedding-2')
+
+
 def wipe_offline(root,profile=None):
     """Wipe her memory while no brain runs (`python launch.py --wipe-memory`): the Setup page's wipe, same files.
     The backup first (memory_f/backups/<id>: the evidence store and brain/memories/), then the empty store and
     transcript; the ledger's open requests are retired (no brain runs, so none of them can finish). Nothing is sent
-    anywhere. A crash midway is finished by the brain's next start (memory_f/reset_pending_<profile>.json, the same
-    journal as a live wipe). Returns {backup_id, backup_dir, retired_requests}."""
+    anywhere. The store is opened with the embedding model the brain uses (embedding_model): a profile that holds
+    another model's vectors is refused as the brain refuses it, with nothing written. A crash midway is finished by the
+    brain's next start (memory_f/reset_pending_<profile>.json, the same journal as a live wipe). Returns {backup_id,
+    backup_dir, retired_requests}."""
     from f_memory import MemoryRuntime
     root=Path(root).resolve()
     storage=(root/'memory_f').resolve()
-    if profile is None:
-        try:cfg=json.loads((root/'config'/'build_f.json').read_text(encoding='utf-8-sig'))
-        except (OSError,ValueError):cfg={}
-        profile=cfg.get('memory_profile','live') if isinstance(cfg,dict) else 'live'
+    try:cfg=json.loads((root/'config'/'build_f.json').read_text(encoding='utf-8-sig'))
+    except (OSError,ValueError):cfg={}
+    if not isinstance(cfg,dict):cfg={}
+    if profile is None:profile=cfg.get('memory_profile','live')
     if profile not in ('live','validation'):raise ValueError('Unexpected memory profile')
     pending=storage/('reset_pending_'+profile+'.json')
     if pending.exists():
@@ -297,7 +308,7 @@ def wipe_offline(root,profile=None):
                            'then run this again if you still need to')
     storage.mkdir(parents=True,exist_ok=True)
     paths={name:root/'brain'/'memories'/name for name in CONTEXT_FILES}
-    memory=MemoryRuntime(storage/profile,seed_path=root/'config'/'seed.json')
+    memory=MemoryRuntime(storage/profile,seed_path=root/'config'/'seed.json',embedding_model=embedding_model(cfg))
     try:
         backup_id=datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')+'_'+uuid.uuid4().hex[:12]
         backup=storage/'backups'/backup_id
