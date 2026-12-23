@@ -63,7 +63,7 @@ from core import (CONFIG_PATH, LIMITS, TERMINAL_EVENTS, TITLES, TOOLS_PATH, Chim
                   never_said, owner_state, place_for, public_tag, public_text, public_view, replies_from, save_config,
                   sender_tag, sound_tags, she_answers, split_message, stored_listen, tools_enabled, turn_context,
                   names_her)
-from core import Budget, owner_id  # noqa: E402  (who he is, and the budgets of public places)
+from core import Budget, owner_id, unfinished, without_cursor  # noqa: E402  (who he is, and the budgets of public places)
 from advisors import (CHIME_ADVISORS, POST_ADVISORS, POST_LINE_CHARS, NoAdvice, in_words, named,  # noqa: E402
                       never_a_problem, never_chime, no_answer, no_answer_words, no_post_advisor, try_advisor,
                       unusable)
@@ -82,6 +82,9 @@ BUSY_AGAIN_S = 1.0                  # a message her brain answered busy for is s
 BUSY_AGAIN_MAX_S = 5.0              # and the gap doubles with each further busy up to this (Outbox._again_in)
 MAX_YIELDING = 50                   # the most turns from public places that wait for her at one time
 MENTIONS_MAX = 100                  # the most accounts one Discord message may be allowed to notify
+STREAM_QUIET_S = 2.0                # a bot's message is read once it was not edited for this long: some post a first
+                                    # piece and edit it until the answer is whole (DiscordBot._finished)
+STREAM_MAX_S = 30.0                 # and at the latest this long after it was posted
 HINT_EVERY_S = 3600                 # how often an unknown sender is told their id
 FEATURES_EVERY_S = 60               # how often a linked brain whose health answer could not be read is asked again
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
@@ -1130,6 +1133,12 @@ class Outbound:
         return (p_problem, "") if 0.0 <= p_problem <= 1.0 else (None, f"{p_problem} is not a probability")
 
 
+class Stream:
+    """A bot's message she waits for: as it stands now, and an event that says it was edited."""
+    def __init__(self, message):
+        self.message, self.edited = message, asyncio.Event()
+
+
 class DiscordBot(Bot):
     platform = "discord"
     bot_turns = 3       # answers to bot accounts in a row, per channel, before a person must speak
@@ -1139,6 +1148,7 @@ class DiscordBot(Bot):
         self.client = None
         self.known = {}                 # allow-listed user id -> {id, handle, name}
         self.unresolved = {}            # allow-listed user id Discord could not resolve -> when it is looked up again
+        self.streams = {}               # message id -> Stream: the messages of bots that are not read yet
         self.lookups = asyncio.Lock()   # one lookup of the allow list at a time (_people)
         self.listen = ListenSettings()
         self.listening = False          # the gateway really sends her server messages that do not @mention her
@@ -1376,9 +1386,21 @@ class DiscordBot(Bot):
         @client.event
         async def on_message(message):
             try:
-                await self._on_message(message)
+                if self.client is not client:
+                    return
+                message = await self._finished(message)
+                if self.client is client:           # not one that was started again while a bot was still writing
+                    await self._on_message(message)
             except Exception as error:
                 log.warning(f"discord: message handling failed: {error}")
+
+        @client.event
+        async def on_message_edit(before, after):
+            try:
+                if self.client is client and before.content != after.content:   # a link's preview is an edit too
+                    self._edited(after)
+            except Exception as error:
+                log.warning(f"discord: an edit was not followed: {error}")
 
         return client
 
@@ -1425,6 +1447,8 @@ class DiscordBot(Bot):
 
     async def stop(self):
         self.epoch += 1
+        for stream in self.streams.values():
+            stream.edited.set()         # nobody waits any longer for a bot to finish (_finished)
         self.online = False
         client, self.client = self.client, None
         if client is not None:
@@ -1444,6 +1468,47 @@ class DiscordBot(Bot):
         entry_id = self._entry_id(message.channel)
         return (epoch != self.epoch or self.client is None or bool(self.tripped(entry_id))
                 or self.quiet(entry_id, message.author.id))
+
+    async def _finished(self, message):
+        """A bot's message as it stands once the bot is done with it; anyone else's at once. A bot that streams its
+        answer posts a first piece and edits it until the text is whole. While it ends in a cursor (core.unfinished)
+        more is to come, and the edit that takes the cursor away ends it. Without one nothing says so, and it is
+        done when it was not edited for STREAM_QUIET_S. After STREAM_MAX_S it is read as it stands. When she is stopped
+        the wait is over, and on_message drops the message."""
+        if (not message.author.bot and message.webhook_id is None) or message.author.id == self.client.user.id:
+            return message
+        epoch, loop = self.epoch, asyncio.get_running_loop()
+        end = loop.time() + STREAM_MAX_S
+        stream = self.streams[message.id] = Stream(message)
+        try:
+            while epoch == self.epoch and (left := end - loop.time()) > 0:
+                writing = unfinished(stream.message.content)
+                stream.edited.clear()
+                try:
+                    await asyncio.wait_for(stream.edited.wait(), left if writing else min(left, STREAM_QUIET_S))
+                except asyncio.TimeoutError:
+                    break
+                if writing and not unfinished(stream.message.content):
+                    break
+        finally:
+            del self.streams[message.id]
+        return stream.message
+
+    def _edited(self, message):
+        """A message was edited: one she waits for goes on (_finished), and one she holds as a line of its channel
+        says there what it says now. It is never a turn: she answers a message once."""
+        stream = self.streams.get(message.id)
+        if stream is not None:
+            stream.message = message
+            stream.edited.set()
+            return
+        room = self.rooms.get(message.channel.id)
+        if room is None:
+            return
+        place, text = self._place(message.channel, message.guild), self._text(message)
+        if place.max_chars:
+            text = clipped(text, place.max_chars)
+        room.edited(message.id, text)
 
     async def _on_message(self, message):
         if self.client is None or message.author.id == getattr(self.client.user, "id", None):
@@ -1488,16 +1553,19 @@ class DiscordBot(Bot):
                     # limit longer than discord.py waits out: the hint is a courtesy, and it is due again in an hour
                     log.info(f"discord: could not send the allow-list hint to {user_id}: {error}")
             return
-        text = self._text(message)
-        if not text:
+        if not self._text(message):
             return
-        if place.max_chars:
-            text = clipped(text, place.max_chars)
         if in_server and not self._may_write(message.channel, message.guild):
             return
         people = await self._people()
         if self._moved_on(epoch, message):
             return
+        # Read after the wait: until its line is recorded nothing else follows an edit of it (_edited).
+        text = self._text(message)
+        if not text:
+            return
+        if place.max_chars:
+            text = clipped(text, place.max_chars)
         if in_server:
             chat, text = await self._server_turn(message, text, people, mentioned, place, epoch)
             if chat is None:
@@ -1786,8 +1854,10 @@ class DiscordBot(Bot):
 
     def _text(self, message):
         """The message's words as she reads them: her own @ (and her bot's role's) cut out of a server message,
-        anyone else's as @handle."""
+        anyone else's as @handle, and no cursor of a bot that never finished its message."""
         text = message.content or ""
+        if message.author.bot or message.webhook_id is not None:
+            text = without_cursor(text)
         if message.guild is not None:
             text = re.sub(rf"<@!?{self.client.user.id}>", " ", text)
             role = getattr(message.guild, "self_role", None)
@@ -1824,7 +1894,8 @@ class DiscordBot(Bot):
         others = tuple({u.id: _person(u) for u in (*message.mentions, replied_author)
                         if u is not None and u.id != me.id}.values())
         return Said(sender, text, self.clock(), mentions_her=mentioned,
-                    replies_to_her=getattr(replied_author, "id", None) == me.id, to_others=bool(others), others=others)
+                    replies_to_her=getattr(replied_author, "id", None) == me.id, to_others=bool(others), others=others,
+                    id=message.id)
 
     def _bot_speaks(self, message, place):
         """A bot account that may start a turn in a public place: the place says `answer_bots`, and the bot

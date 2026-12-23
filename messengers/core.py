@@ -2320,6 +2320,20 @@ class Said:
     others: tuple = ()             # those people, {id, handle, name}, as far as Discord says who they are
     ago: float = None              # a background line: how long before the message she answers it was said
                                    # (Room.transcript); None: just now
+    id: int = None                 # the message's own id, by which an edit of it finds the line (Room.edited)
+
+
+# What a bot that streams its answer into one message, by editing it, writes at the end while more is to come.
+_CURSOR_RE = re.compile(r"\s*[\u2588-\u258F]\s*$")
+
+
+def unfinished(text: str) -> bool:
+    """A bot's message that ends in a cursor (a block such as ▌): it is still being written."""
+    return bool(_CURSOR_RE.search(text or ""))
+
+
+def without_cursor(text: str) -> str:
+    return _CURSOR_RE.sub("", text or "")
 
 
 @dataclass(frozen=True)
@@ -2347,6 +2361,7 @@ class Room:
         self.thread = None
         self.lines = deque(maxlen=settings.context_messages)
         self.gone = deque(maxlen=settings.context_messages)   # lines pushed out by a newer one, newest last (joined)
+        self.edits = {}                # message id -> what one of the lines says since its message was edited
         self.refused = {}              # account id -> its line kept from a message over its cap (record_refused)
 
     def follow(self, settings: ListenSettings) -> None:
@@ -2435,11 +2450,19 @@ class Room:
         """She sent a message in this channel answering author_id."""
         self.thread = Thread(author_id, at)
 
+    def edited(self, message_id: int, text: str) -> None:
+        """A message was edited: if it is one of the lines, that line says `text` from now on."""
+        held = {line.id for line in (*self.lines, *self.gone)}
+        self.edits = {mid: kept for mid, kept in self.edits.items() if mid in held}
+        if message_id in held:
+            self.edits[message_id] = text
+
     def transcript(self, now: float) -> tuple:
         """The lines she is given with a message that arrives at `now`, oldest first: those not older than
         context_max_age_s, each with how long before it was said (Said.ago, for _heard_block)."""
         self._expire(now)
-        return tuple(dataclasses.replace(line, ago=max(0.0, now - line.at)) for line in self.lines)
+        return tuple(dataclasses.replace(line, text=self.edits.get(line.id, line.text), ago=max(0.0, now - line.at))
+                     for line in self.lines)
 
 
 class ChimeDecider:
