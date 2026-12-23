@@ -92,7 +92,9 @@ channel of your own server is never kept in her memory; a bot that DMs her is ke
 message in a channel of your server that is not to her is still a background line there (below), so it goes with
 your next turn in that channel and can be put to whoever decides about joining in. She answers bot accounts at most 3 times in a row in one channel, then stays quiet toward bots there until a person
 speaks, and she never pings a bot: an `@handle` of a bot in her words stays plain text, and her note on a bot's turn
-says it is a bot account and that an @ does not reach it.
+says it is a bot account and that an @ does not reach it. What she says to a bot account goes out as one
+message, her quick line and her real reply joined, when her turn ends: a bot answers the first message it receives,
+and would answer her quick line before her real reply is there. People still get the two.
 
 ## Listening in server channels
 
@@ -162,8 +164,8 @@ the contributor's own ([docs/measurements/](measurements/README.md)); `scripts/e
 the servers and channels her bot can see (`· she cannot write here` where it lacks *Send Messages*), or **Paste a
 channel id…** (Discord: right-click the channel → *Copy Channel ID*). The editor opens on the channel:
 
-- **Her name calls her here**, **Answer as a Discord reply** (her first message replies to the one it answers, which
-  notifies its author), **Join in here** (*As everywhere*, *Yes*, *No*).
+- **Her name calls her here**, **Answer as a Discord reply** (every message of hers in a turn replies to the message it
+  answers: her quick line, her real reply, and each piece of one split for Discord's limit; each notifies its author), **Join in here** (*As everywhere*, *Yes*, *No*).
 - **Ignored accounts (user ids)**: their messages there are as if never written.
 - **Only listed channels there**: on that server she hears nothing outside the channels listed on the card, an
   @mention included. A server left so with none of its channels listed gets a row of its own with **Hear it again**.
@@ -509,7 +511,7 @@ Discord DM, server message or public channel / Telegram message (someone she hea
   → outbox: one turn at a time; public channels wait for every other chat
   → brain  emit("message", {text, turn_id, context, channel, origin})     brain/PROTOCOL.md
   ← busy                 → sent again in a moment (a turn at home is not protected yet)
-  ← surface_done.reply   → her quick line (held with the rest in a checked public channel)
+  ← surface_done.reply   → her quick line (held with the rest in a checked public channel, or for a bot)
   ← deep_done.speech     → her real reply (segments with Her sounds as emoji on; her quick line's repeat
                            already cut by the brain)
   ← end, or dropped      → the turn is over

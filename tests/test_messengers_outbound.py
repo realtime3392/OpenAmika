@@ -21,8 +21,8 @@ for path in (ROOT / "messengers", ROOT / "tests"):
 
 import core  # noqa: E402
 from _llm_stub import ADVISE, LlmStub  # noqa: E402
-from test_messengers_listen import (DEFAULT_LISTEN, FRIEND, GUILD, HER, OWNER, STRANGER, THIRD,  # noqa: E402
-                                    FakeChannel, FakeClient, ServerChannel, a_message, advisors, needs_discord,
+from test_messengers_listen import (COMPANION, DEFAULT_LISTEN, FRIEND, GUILD, HER, OWNER, STRANGER,  # noqa: E402
+                                    THIRD, FakeChannel, FakeClient, ServerChannel, a_message, advisors, needs_discord,
                                     service, settle, until)
 from test_messengers_places import PASSERBY, PUBLIC, PublicServer, config_file  # noqa: E402
 
@@ -564,9 +564,20 @@ class PostCheck(Checked):
         self.assertEqual(seen, [[], [], ["oh!", "smaller numbers"]])       # nothing goes out before the turn ends
         self.assertEqual([ask.line for ask in advisor_fake.asks], ["oh!\nsmaller numbers"])
         first, second = self.lobby.sends
-        self.assertIn("reference", first)                         # the first of them is still the reply
-        self.assertNotIn("reference", second)
+        self.assertIs(first["reference"].to, second["reference"].to)      # both are replies to the same message
+        self.assertEqual((first["mention_author"], second["mention_author"]), (True, True))
         self.assertEqual((self.brain.protects, self.brain.spoken), (1, [turn_id]))
+
+    async def test_a_bots_turn_in_a_checked_place_is_checked_and_posted_as_one_message(self):
+        self.cfg["discord"]["listen"]["places"]["60"]["answer_bots"] = True
+        await self.start_bot()
+        seen, turn_id = await self.a_turn(self.lobby, self.QUICK_THEN_REPLY, author=COMPANION)
+        self.assertEqual(seen, [[], [], ["oh!\nsmaller numbers"]])
+        self.assertEqual([ask.line for ask in advisor_fake.asks], ["oh!\nsmaller numbers"])
+        self.assertEqual((self.brain.protects, self.brain.spoken), (1, [turn_id]))
+        advisor_fake.p = 0.9                                              # a problem: nothing of the turn goes out
+        seen, _ = await self.a_turn(self.lobby, self.QUICK_THEN_REPLY, author=COMPANION)
+        self.assertEqual(seen[-1], ["oh!\nsmaller numbers"])
 
     async def test_lines_that_are_a_problem_only_together_are_held_back_together(self):
         async def by_text(ask):

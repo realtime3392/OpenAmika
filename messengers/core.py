@@ -1980,7 +1980,7 @@ class Place:
     listed: bool = False           # the channel has an entry in listen.places
     hear: str = "allowlist"        # "humans": every human account speaking here is heard, no allow list needed
     name_wake: bool = True         # her bare name or a nickname makes a message "continuing"
-    reply_to: bool = False         # her first message of a turn is a Discord reply to the message it answers
+    reply_to: bool = False         # every message of hers in a turn is a Discord reply to the one it answers
     own_chime: bool = False        # it has chime overrides or is public, so it paces its chime-ins by itself
     deaf: bool = False             # not a place, on a server with only_places: nothing said here exists for her
     muted: frozenset = frozenset()     # accounts whose messages here are as if they were never written

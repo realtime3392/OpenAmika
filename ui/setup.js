@@ -2065,7 +2065,7 @@
         numItem("sheetSendsWindow", ["trip", "sends_window_s"], "Her messages within (s)", ["place", "trip", "sends_window_s"], rangeOf(["place", "trip", "sends_window_s"])[2], false, null, { shown: tripping }));
     } else {
       swItem("sheetNameWake", ["name_wake"], "Her name calls her here", null, { shown: listening });
-      swItem("sheetReplyTo", ["reply_to"], "Answer as a Discord reply", "Her first message is a reply to the one it answers, which notifies its author.");
+      swItem("sheetReplyTo", ["reply_to"], "Answer as a Discord reply", "Every message of hers in a turn is a reply to the one it answers, and each notifies its author.");
       const select = el("select", { id: "sheetJoin" },
         el("option", { value: "", text: "As everywhere" }), el("option", { value: "yes", text: "Yes" }), el("option", { value: "no", text: "No" }));
       const given = at(sheet.entry, ["chime", "enabled"]);

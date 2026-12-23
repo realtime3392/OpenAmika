@@ -130,6 +130,8 @@ class Chat:
         """One of her lines as this chat sends it, before it is split to the chat's limit (Outbox.on_event)."""
         return text
 
+    one_message = False     # her lines of a turn are kept and posted as one message when the turn ends
+
     async def send(self, text):
         raise NotImplementedError
 
@@ -156,7 +158,11 @@ class DiscordChat(Chat):
         self.sender, self.people = sender, people or []
         self.owner, self.heard, self.spoke, self.addressed = owner, heard, spoke, addressed
         self.names = names                 # a public place with name wake: the names that are hers there
-        self.reply_to = reply_to           # a reference to the message this turn answers, in a place with reply_to
+        # A reference to the message this turn answers, in a place with reply_to. Every message of hers in the turn
+        # is a Discord reply to it, her real reply like her quick line, and each piece of one split for Discord's
+        # limit: a reader that follows what is attached to a message finds her whole answer there. Each notifies
+        # its author, as a person's second reply to the same message does.
+        self.reply_to = reply_to
         self.public, self.yields, self.max_wait_s, self.outbound = public, yields, max_wait_s, outbound
         self.dropped = dropped             # called when the turn never reaches her, to give its per_person slot back
         self.silenced = False              # a public place: the reply was refused, so this turn sends nothing more
@@ -211,6 +217,13 @@ class DiscordChat(Chat):
         listened in server channels. In a server channel it waits until more of her is coming."""
         return self.dm
 
+    @property
+    def one_message(self):
+        """A bot answers the first message it receives: her quick line, before her real reply is there. So what
+        she says to a bot account goes out as one message, her quick line and her real reply joined, when the turn
+        ends. People get the two messages, the way a person texts twice."""
+        return bool((self.sender or {}).get("is_bot"))
+
     def as_sent(self, text):
         """Outside a public place her @handle and @name of the people she may call on become real mentions
         here, before the split: a mention is longer than the name it stands for, so a piece cut first could
@@ -222,6 +235,7 @@ class DiscordChat(Chat):
             raise NotSent
         # She never pings a bot account: two companions that ping each other answer each other without end. The
         # reply pings the author of the message she answers only when that is a person.
+        reference = self.reply_to
         person = not (self.sender or {}).get("is_bot")
         if self.public:
             # Anyone can speak to her here and so steer what she writes. Whatever is in her text, an @handle or
@@ -240,10 +254,10 @@ class DiscordChat(Chat):
                 everyone=False, roles=False, users=[discord.Object(id=i) for i in ids[:MENTIONS_MAX]],
                 replied_user=person)}
         try:
-            if self.reply_to is not None:
+            if reference is not None:
                 # The reply pings the author of the message it answers: the code addresses the right person.
                 try:
-                    await self.channel.send(text, reference=self.reply_to, mention_author=person, **how)
+                    await self.channel.send(text, reference=reference, mention_author=person, **how)
                 except discord.HTTPException as error:
                     # Only a refusal of the reply itself, which leaves the message she answers standing, is a
                     # reason to send the same words plain: the channel's history is closed to her. Any other
@@ -254,6 +268,7 @@ class DiscordChat(Chat):
                     if not self._history_closed(error):
                         raise
                     log.info(f"{self.label}: could not send as a reply ({str(error)[:80]}); sending it plain")
+                    self.reply_to = None   # the rest of the turn too: Discord would refuse each reply the same way
                     await self.channel.send(text, **how)
             else:
                 await self.channel.send(text, **how)
@@ -273,7 +288,6 @@ class DiscordChat(Chat):
                 log.warning(f"{self.label}: Discord refused her message (HTTP {error.status}, code {code}); "
                             "nothing more of this turn is posted in a public place")
             raise NotSent from error
-        self.reply_to = None               # only her first delivered message of the turn is the reply
         if self.outbound is not None:
             self.outbound.sent()
         if self.spoke is not None:
@@ -470,7 +484,7 @@ class Turn:
                                         # it was given up. on_event ends it in order, under the lock
         self.sent = 0
         self.links = 0                  # links taken out of her words, in a public place
-        self.lines = []                 # her lines so far, in a checked public place: kept until the turn ends
+        self.lines = []                 # her lines so far, where they are kept until the turn ends (_deliver)
         self.busy = False               # her brain answered busy: it started nothing, and the message is sent again
         self.again = False              # her brain dropped it before she said anything of it: queued once more
 
@@ -775,7 +789,7 @@ class Outbox:
                 await self._deliver(turn, turn.chat.as_sent(text), system=(event == "error"))
             if event == "surface_done":
                 # Once her quick line is out: "typing…" while her deep layer writes on, or while her lines wait
-                # for the check of a public place (Turn.lines); a quick line with nothing after it was all.
+                # for the end of the turn (Turn.lines); a quick line with nothing after it was all.
                 if str(data.get("mode") or "") in ("think", "say+think") or turn.lines:
                     turn.answers.set()
                 else:
@@ -843,15 +857,22 @@ class Outbox:
                 # together at the end.
                 turn.lines.append(text)
                 return
+        if turn.chat.one_message and not system:
+            turn.lines.append(text)
+            return
         await self._send(turn, text, system)
 
     async def _post_checked(self, turn):
-        """The end of a turn in a checked public place: its lines are compared with never_say and put to the
-        outbound advisor as one text, as they would be posted (after the mention markup and the links are out,
-        before the split). They are posted in order if all of it passes, and none of them is posted otherwise."""
+        """The end of a turn whose lines were kept. In a checked public place they are compared with never_say and
+        put to the outbound advisor as one text, as they would be posted (after the mention markup and the links
+        are out, before the split). They are posted in order if all of it passes, and none of them is posted
+        otherwise. Lines kept for a bot (Chat.one_message) are posted as one message, checked or not."""
         lines, turn.lines = turn.lines, []
-        if not await turn.chat.outbound.may_post("\n".join(lines)):
+        checked = turn.chat.public and turn.chat.outbound is not None and turn.chat.outbound.checked
+        if checked and not await turn.chat.outbound.may_post("\n".join(lines)):
             return
+        if turn.chat.one_message:
+            lines = ["\n".join(lines)]         # to a bot: one message (Chat.one_message), the text that was checked
         if turn.halted:
             # The turn was given up while the advisor was asked. Its answer comes too late for the room.
             log.info(f"turn {turn.turn_id}: given up before its check was answered; nothing of it is posted")

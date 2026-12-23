@@ -1867,6 +1867,17 @@ class NoPingForABot(PublicServer, ServerChannel):
         await self.mention(FRIEND, "and me?", channel=self.den, at=3000)        # a person is still pinged by it
         self.assertEqual((self.den.sends[-1]["mention_author"], notified(self.den.sends[-1])[3]), (True, True))
 
+    async def test_her_quick_line_and_her_real_reply_go_to_a_bot_as_one_message_and_to_a_person_as_two(self):
+        # A bot answers the first message it receives, so her real reply must not come second.
+        await self.pinged_in_lobby(COMPANION, "hi Amika", at=1000, quick="oh!", answer="smaller numbers")
+        await self.mention(COMPANION, "hi Amika", channel=self.den, at=2000, quick="oh!", answer="smaller numbers")
+        for channel in (self.lobby, self.den):
+            [sent] = channel.sends
+            self.assertEqual(sent["text"], "oh!\nsmaller numbers")
+            self.assertIn("reference", sent)
+        await self.mention(FRIEND, "and me?", channel=self.den, at=3000, quick="oh!", answer="smaller numbers")
+        self.assertEqual([sent["text"] for sent in self.den.sends[1:]], ["oh!", "smaller numbers"])
+
     async def test_a_raw_mention_of_a_bot_in_her_words_notifies_only_the_people_she_may_call_on(self):
         await self.mention(FRIEND, "who is around?", at=1000, answer=f"<@{COMPANION.id}> and @kiri")
         [sent] = self.channel.sends
@@ -2027,16 +2038,24 @@ class ReplyTo(PublicServer, ServerChannel):
         self.bot.client.get_channel = {60: self.lobby}.get
         return await self.bot.chat_from_ref({"platform": "discord", "chat_id": "60", "label": "Discord #lobby"})
 
-    async def test_her_first_message_of_a_turn_is_a_reply_to_the_message_it_answers_and_the_next_is_plain(self):
+    async def test_her_quick_line_and_her_real_reply_are_both_replies_to_the_message_they_answer(self):
         await self.pinged_in_lobby(STRANGER, "what is quantization?", quick="oh!", answer="smaller numbers")
         first, second = self.lobby.sends
         self.assertEqual((first["text"], second["text"]), ("oh!", "smaller numbers"))
-        self.assertIs(first["reference"].to, self.said)
-        self.assertIs(first["mention_author"], True)
-        self.assertEqual(set(second), PLAIN_IN_PUBLIC)
-        self.assertIs(first["suppress_embeds"], True)
         for sent in (first, second):
+            self.assertIs(sent["reference"].to, self.said)        # the message, not her own quick line
+            self.assertIs(sent["suppress_embeds"], True)
+            # each notifies its author, as a person's second reply to the same message does
+            self.assertIs(sent["mention_author"], True)
             self.assertEqual(notified(sent), NOBODY_BUT_THE_REPLY)
+
+    async def test_every_piece_of_a_message_split_for_discords_limit_is_a_reply_that_notifies(self):
+        await self.pinged_in_lobby(STRANGER, "tell me everything", quick="oh!", answer="word " * 1000)
+        quick, *pieces = self.lobby.sends
+        self.assertGreater(len(pieces), 1)
+        for sent in (quick, *pieces):
+            self.assertIs(sent["reference"].to, self.said)
+            self.assertIs(sent["mention_author"], True)
 
     async def test_each_turn_replies_to_its_own_message(self):
         await self.pinged_in_lobby(STRANGER, "one", at=1000)
