@@ -40,6 +40,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import functools
 import json
 import logging
 import os
@@ -63,7 +64,7 @@ from core import (CONFIG_PATH, LIMITS, TERMINAL_EVENTS, TITLES, TOOLS_PATH, Chim
                   never_said, owner_state, place_for, public_tag, public_text, public_view, replies_from, save_config,
                   sender_tag, sound_tags, she_answers, split_message, stored_listen, tools_enabled, turn_context,
                   names_her)
-from core import Budget, owner_id, unfinished, without_cursor  # noqa: E402  (who he is, and the budgets of public places)
+from core import Budget, history_people, owner_id, unfinished, without_cursor  # noqa: E402
 from advisors import (CHIME_ADVISORS, POST_ADVISORS, POST_LINE_CHARS, NoAdvice, in_words, named,  # noqa: E402
                       never_a_problem, never_chime, no_answer, no_answer_words, no_post_advisor, try_advisor,
                       unusable)
@@ -85,6 +86,8 @@ MENTIONS_MAX = 100                  # the most accounts one Discord message may 
 STREAM_QUIET_S = 2.0                # a bot's message is read once it was not edited for this long: some post a first
                                     # piece and edit it until the answer is whole (DiscordBot._finished)
 STREAM_MAX_S = 30.0                 # and at the latest this long after it was posted
+HISTORY_MESSAGES = 50               # how far back a channel's history says whom she may call on in a public place
+HISTORY_WAIT_S = 3.0                # and how long Discord may take to say it, before the turn goes on without
 HINT_EVERY_S = 3600                 # how often an unknown sender is told their id
 FEATURES_EVERY_S = 60               # how often a linked brain whose health answer could not be read is asked again
 TELEGRAM_API = "https://api.telegram.org/bot{token}/{method}"
@@ -133,6 +136,13 @@ class Chat:
         """One of her lines as this chat sends it, before it is split to the chat's limit (Outbox.on_event)."""
         return text
 
+    def as_posted(self, text):
+        """One of her messages right before it is split and sent (Outbox._send)."""
+        return text
+
+    async def ready(self):
+        """Right before a turn of this chat goes to her brain (Outbox._turn): what has to be asked for it first."""
+
     one_message = False     # her lines of a turn are kept and posted as one message when the turn ends
 
     async def send(self, text):
@@ -168,12 +178,20 @@ class DiscordChat(Chat):
         self.reply_to = reply_to
         self.public, self.yields, self.max_wait_s, self.outbound = public, yields, max_wait_s, outbound
         self.dropped = dropped             # called when the turn never reaches her, to give its per_person slot back
+        self.present = None                # a public place: looks up who she may call on there (DiscordBot._present)
         self.silenced = False              # a public place: the reply was refused, so this turn sends nothing more
 
     def context(self):
         return turn_context(self.platform, self.sender, self.people, owner=self.owner, heard=self.heard,
                             addressed=self.addressed, public=self.public, names=self.names, sounds=self.sounds,
                             owner_known=self.owner_set, dm=self.dm)
+
+    async def ready(self):
+        """In a public place: the channel's history says whom she may call on. A turn her brain was too busy for is
+        sent again (Outbox._back_in_line), and the history is not asked again then. It never raises (_present)."""
+        if self.present is not None:
+            present, self.present = self.present, None
+            self.people = await present()
 
     def origin(self):
         """A public place is its own audience: what is said there may be repeated there, and nothing said
@@ -230,32 +248,40 @@ class DiscordChat(Chat):
     def as_sent(self, text):
         """Outside a public place her @handle and @name of the people she may call on become real mentions
         here, before the split: a mention is longer than the name it stands for, so a piece cut first could
-        grow past Discord's 2,000 characters and be refused. In a public place nobody is called."""
+        grow past Discord's 2,000 characters and be refused. In a public place that waits (as_posted)."""
         return text if self.public else discord_mentions(text, self.people)
+
+    def as_posted(self, text):
+        """In a public place her @handle of the people she may call on there (core.history_people) becomes a real
+        mention only here: after every mention she wrote herself was taken out of her words (public_text) and
+        after the check of the place read them, and still before the split."""
+        return discord_mentions(text, self.people) if self.public else text
 
     async def send(self, text):
         if self.silenced:
             raise NotSent
-        # She never pings a bot account: two companions that ping each other answer each other without end. The
-        # reply pings the author of the message she answers only when that is a person.
+        # The reply pings the author of the message she answers. In a public place that is a bot too: companions
+        # are there to talk to each other, and Place.bot_turns ends a run of answers to bots. Elsewhere she pings
+        # no bot account.
         reference = self.reply_to
-        person = not (self.sender or {}).get("is_bot")
+        person = self.public or not (self.sender or {}).get("is_bot")
+        # Only the people she may call on whose mention is in this message (as_sent or as_posted made them),
+        # outside a public place never a bot: a raw <@id> of anyone else in her words is drawn as a mention and
+        # notifies nobody. Discord takes at most MENTIONS_MAX ids here and refuses a message with more, so the list is not the allow list.
+        named = set(re.findall(r"<@!?(\d+)>", text))
+        ids = sorted({int(p["id"]) for p in self.people if not p.get("is_bot") and str(p["id"]) in named})
+        users = [discord.Object(id=i) for i in ids[:MENTIONS_MAX]]
         if self.public:
-            # Anyone can speak to her here and so steer what she writes. Whatever is in her text, an @handle or
-            # a raw <@id>, <@&role> or @everyone, Discord notifies nobody for it. Only the reply below does,
-            # and only the author of the message she answers.
+            # Anyone can speak to her here and so steer what she writes. Whatever she wrote herself, a raw <@id>,
+            # <@&role> or @everyone, is out of her text by now (public_text) and Discord notifies nobody for it.
+            # Only the reply below does, for the author of the message she answers, and a mention as_posted made,
+            # for someone who appears in this channel's history (core.history_people).
             # A link that got past strip_links must not unfurl into a preview either.
-            how = {"allowed_mentions": discord.AllowedMentions(everyone=False, roles=False, users=False,
+            how = {"allowed_mentions": discord.AllowedMentions(everyone=False, roles=False, users=users or False,
                                                                replied_user=person), "suppress_embeds": True}
         else:
-            # Only the people she may call on whose mention is in this message (as_sent made them), never a bot:
-            # a raw <@id> of anyone else in her words is drawn as a mention and notifies nobody. Discord takes
-            # at most MENTIONS_MAX ids here and refuses a message with more, so the list is not the allow list.
-            named = set(re.findall(r"<@!?(\d+)>", text))
-            ids = sorted({int(p["id"]) for p in self.people if not p.get("is_bot") and str(p["id"]) in named})
             how = {"allowed_mentions": discord.AllowedMentions(
-                everyone=False, roles=False, users=[discord.Object(id=i) for i in ids[:MENTIONS_MAX]],
-                replied_user=person)}
+                everyone=False, roles=False, users=users, replied_user=person)}
         try:
             if reference is not None:
                 # The reply pings the author of the message it answers: the code addresses the right person.
@@ -663,6 +689,14 @@ class Outbox:
         # chose not to answer, and a room read that as being ignored.
         typing = asyncio.create_task(self._typing_once_she_answers(turn))
         try:
+            await chat.ready()
+            if chat.public and (chat.off or not brain.connected):
+                # Asking takes a moment: her brain went in that time, or the place was switched off.
+                if not chat.off:
+                    log.info(f"{chat.label}: her brain is not connected; nothing is posted in a public place")
+                chat.unanswered()
+                turn.halted = True
+                return False
             chat.sounds = bool(getattr(self.service, "cfg", {}).get("sfx_emoji"))
             await brain.send(text, turn.turn_id, chat.context(), channel=platform, origin=chat.origin())
             try:
@@ -884,7 +918,7 @@ class Outbox:
             await self._send(turn, line)
 
     async def _send(self, turn, text, system=False):
-        for piece in split_message(text, turn.chat.limit):
+        for piece in split_message(turn.chat.as_posted(text), turn.chat.limit):
             if turn.halted:
                 return
             if turn.chat.off:              # the rest of a line whose last message switched the place off
@@ -1180,9 +1214,9 @@ class DiscordBot(Bot):
 
     async def _people(self):
         """The allow-listed people (looked up once each). They are who she can call on, except in a place that
-        hears every human, where she can call on nobody. An id Discord cannot resolve (a deleted account, a typo)
-        is said once and looked up again only after LOOKUP_AGAIN_S, and the messages that arrive while a lookup
-        runs wait for it instead of starting their own."""
+        hears every human (DiscordBot._present says who there). An id Discord cannot resolve (a deleted
+        account, a typo) is said once and looked up again only after LOOKUP_AGAIN_S, and the messages that arrive while
+        a lookup runs wait for it instead of starting their own."""
         async with self.lookups:
             now = self.clock()
             for user_id in sorted(self.allowed - set(self.known)):
@@ -1890,12 +1924,15 @@ class DiscordBot(Bot):
 
     def _said(self, message, text, sender, mentioned=False):
         me = self.client.user
-        replied_author = getattr(self._replied(message), "author", None)
-        others = tuple({u.id: _person(u) for u in (*message.mentions, replied_author)
-                        if u is not None and u.id != me.id}.values())
+        replied = self._replied(message)
+        replied_author = getattr(replied, "author", None)
+        to_others = {u.id: u for u in (*message.mentions, replied_author) if u is not None and u.id != me.id}
+        # a webhook she could not call on: the reply is still to someone else
+        hook_id = replied_author.id if getattr(replied, "webhook_id", None) is not None else None
         return Said(sender, text, self.clock(), mentions_her=mentioned,
-                    replies_to_her=getattr(replied_author, "id", None) == me.id, to_others=bool(others), others=others,
-                    id=message.id)
+                    replies_to_her=getattr(replied_author, "id", None) == me.id, to_others=bool(to_others),
+                    others=tuple(_person(u) for u in to_others.values() if u.id != hook_id),
+                    webhook=message.webhook_id is not None, id=message.id)
 
     def _bot_speaks(self, message, place):
         """A bot account that may start a turn in a public place: the place says `answer_bots`, and the bot
@@ -1903,7 +1940,7 @@ class DiscordBot(Bot):
         @mention each other: they write a name. No allow list, as for a person there: a companion in the room is one
         more stranger, and being on the list would also let it DM her. A webhook never does, since anyone with
         the hook can post under any name. Everything else of the place still holds for its turn: the per-person
-        cap, the post check, no ping, and at most `bot_turns` answers to bots in a row there.
+        cap, the post check, and at most `bot_turns` answers to bots in a row there.
         Her name is looked for in what she reads of the message (cut at max_chars), as for a person: a name she is
         never given does not address her."""
         if not place.answer_bots or message.webhook_id is not None:
@@ -2076,7 +2113,9 @@ class DiscordBot(Bot):
             owner = {"id": owner_id, **({"name": shown} if shown and self.listen.public_owner_name == "display"
                                          else {})}
         if place.public:
-            people = []         # nobody to call on: a stranger could have her ping whoever is in the room
+            # Only who appears in this channel's history, never whoever else is on the server: a stranger could
+            # have her ping them (core.history_people).
+            people = []                    # looked up right before the turn is sent (DiscordChat.ready)
         # A Discord reply that pings her (Discord's default) has her in message.mentions too, and no @ of hers in its
         # words: her note calls it the reply it is.
         role = getattr(message.guild, "self_role", None)
@@ -2104,10 +2143,39 @@ class DiscordBot(Bot):
                                               owner=(owner or {}).get("name", "")
                                               if owner_id and str(sender["id"]) == owner_id else None)
                                      if place.public else None))
+        if place.public:
+            chat.present = functools.partial(self._present, message, place, said, lines, owner_id)
         # In a public place his own message is tagged [Discord: 他本人], with no name or handle (core.public_tag),
         # and anyone else's name and handle are data there, as on her background lines.
         tag = public_tag("discord", sender, owner_id) if place.public else sender_tag("discord", sender)
         return chat, f"{tag} {text}"
+
+    async def _present(self, message, place, said, lines, owner_id):
+        """Who she may call on in a public place (core.history_people): who wrote the message she answers or is
+        mentioned in it, then the same of the channel's last HISTORY_MESSAGES messages, asked of Discord, so that a
+        restart of hers forgets nobody. Where Discord does not say (no permission to read the history, too slow),
+        the lines she heard herself stand in. A webhook is no account to ping and posts under any name, and an
+        ignored account is as if it never wrote. It never raises."""
+        async def read():
+            return [m async for m in message.channel.history(limit=HISTORY_MESSAGES, before=message)]
+
+        me, entry_id = self.client.user.id, self._entry_id(message.channel)     # the bot may be stopped meanwhile
+
+        def ignored(user_id):
+            return user_id in place.muted or self.quiet(entry_id, user_id)
+
+        present = [said.author, *said.others]
+        try:
+            for past in await asyncio.wait_for(read(), HISTORY_WAIT_S):
+                if past.webhook_id is None and not ignored(past.author.id):
+                    present += [_person(user) for user in (past.author, *past.mentions)]
+        except Exception as error:
+            log.info(f"discord: the channel's history was not read ({type(error).__name__}); she may call on those "
+                     "she heard there herself")
+        for line in reversed(lines):
+            if not line.webhook and not ignored(line.author["id"]):
+                present += [line.author, *line.others]
+        return history_people([p for p in present if p["id"] != me and not ignored(p["id"])], owner_id)
 
     def _may_start(self, turns, said, where):
         """This account may start a turn now, and the turn is counted (Place.per_person and the budgets the

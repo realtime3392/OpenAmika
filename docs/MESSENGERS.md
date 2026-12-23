@@ -91,8 +91,8 @@ channel of your own server is never kept in her memory; a bot that DMs her is ke
 (a bot in a channel open to everyone: see [Other bots in a public channel](#other-bots-in-a-public-channel)). A bot's
 message in a channel of your server that is not to her is still a background line there (below), so it goes with
 your next turn in that channel and can be put to whoever decides about joining in. She answers bot accounts at most 3 times in a row in one channel, then stays quiet toward bots there until a person
-speaks, and she never pings a bot: an `@handle` of a bot in her words stays plain text, and her note on a bot's turn
-says it is a bot account and that an @ does not reach it. What she says to a bot account goes out as one
+speaks, and outside a public channel she never pings a bot: an `@handle` of a bot in her words stays plain text, and
+her note on a bot's turn says it is a bot account and that an @ does not reach it. What she says to a bot account goes out as one
 message, her quick line and her real reply joined, when her turn ends: a bot answers the first message it receives,
 and would answer her quick line before her real reply is there. People still get the two.
 Some bots stream an answer: they post a first piece and edit it until it is whole. So she reads a bot's message once it
@@ -228,9 +228,14 @@ her name does not call her, and she keeps no background lines there. A stranger 
 
 - your talks with her, her memories of you, your name or your city, her clock or her day, or her helpers;
 - your name from her by default: her note says not to name you; **She may say your Discord name** lets her use your
-  Discord display name, never your handle;
-- a ping of anyone: an `@handle` in her words stays plain text, Discord's mention markup is taken out, and `@everyone`
-  and `@here` go out as plain words; the one person notified is the one she answers, through the reply;
+  Discord display name. Your handle is in her note only when you appear in the channel's history, so that she can `@`
+  you;
+- a ping of anyone who does not appear in the channel's history: Discord's mention markup is taken out of her words, and
+  `@everyone` and `@here` go out as plain words. Notified are the one she answers, through the reply, and whoever
+  she writes an `@` of, by handle or display name, if they appear in the channel's last 50 messages: they wrote
+  one, or one mentions them (the 20 latest accounts; it takes *Read Message History*, else only what she heard since
+  she started counts). Bots and you are called on like
+  anyone. An `@` of anybody else stays plain text;
 - a link: links and invites are taken out of her words, and her messages there show no preview;
 - a line she starts herself (those go only to your own chats), a DM (the allow list still holds for DMs), or a notice
   of the service (an error from her brain goes to the log only);
@@ -305,8 +310,9 @@ the room. A check with no answer counts against nobody. All six numbers are in t
 Bot accounts start no turn there; with **Server channels** on, their messages are background lines (at most 2 of each
 bot at a time). **Let other bots talk to her here** answers a bot that @mentions her or replies to her (or uses her
 bot's username, or any of her names with **Her name calls her here**), with no allow list and under every rule above,
-at most **Answers to bots in a row** (3) before a person speaks. No bot gains a DM through it. With **Remember what is
-said here** on, what a bot says to her there is kept like anyone's words there.
+at most **Answers to bots in a row** (3) before a person speaks. There her reply and her `@` notify a bot as they do a
+person; that number is what ends a run of two companions answering each other. No bot gains a DM through it. With
+**Remember what is said here** on, what a bot says to her there is kept like anyone's words there.
 
 ## Her sounds as emoji
 
@@ -351,7 +357,7 @@ curl -X POST http://127.0.0.1:5202/api/build_f/forget -H 'Content-Type: applicat
 | What | Where it goes | When |
 |---|---|---|
 | what people write to her and what she answers | Discord or Telegram, and everyone in the chat | always |
-| the message she answers (at most 2000 characters; 600 by default in a public channel); on Discord its writer's display name and handle (none on a DM she takes for yours, and on your own message in a public channel no handle and your display name only with **She may say your Discord name**); her note (in a server channel it names you and everyone on your allow list by display name and handle); the background lines (8 by default, up to 50) with names and handles | her language model: OpenRouter, Alibaba Model Studio or the server you chose; your own network on Ollama | each message she answers |
+| the message she answers (at most 2000 characters; 600 by default in a public channel); on Discord its writer's display name and handle (none on a DM she takes for yours, and on your own message in a public channel no handle and your display name only with **She may say your Discord name**); her note (in a server channel it names you and everyone on your allow list by display name and handle; in a public channel instead up to 20 accounts from the channel's last 50 messages by handle and display name, you by your handle if you are one of them); the background lines (8 by default, up to 50) with names and handles | her language model: OpenRouter, Alibaba Model Studio or the server you chose; your own network on Ollama | each message she answers |
 | the exchange, as she wrote it (in a public channel with the links and mentions that the post left out) | her history on your PC (`brain\memories\conversations.json`); a later turn is shown the latest of it from its own company only: all your chats for yours, that one DM or channel for anyone else | once her answer is delivered, in every chat, public channels and bots included; a turn that is not delivered stays in the file only until her next turn begins |
 | the exchange, for later recall | her memory on your PC (`memory_f\`), under the writer's account id | once her answer is delivered; in a public channel only with **Remember what is said here** (a bot's words there too); never for a bot in a channel of your own server |
 | her names, the channel's last 6 lines with names and handles, the new message | whoever decides about joining in: her own model (its provider) or your decision server | joining in on: each message nobody addressed to her, when the pause and the counts allow |
@@ -532,7 +538,8 @@ Discord DM, server message or public channel / Telegram message (someone she hea
   phone, you not next to her (not said in a public channel); where she is by name ("in my Discord channel on your
   server"), so she never says a bare "here"; that only words reach her; who wrote it and whether it is you; how it
   reached her (an @mention or a reply; in a public channel also her name); whom she may @; the background lines. In a public channel it is another
-  text: not your server, everyone reads her reply, no names of yours, no @, no links, no private matters, no time, and
+  text: not your server, everyone reads her reply, no names of yours, an @ only of who appears in the
+  channel's history (you too), no links, no private matters, no time, and
   what is no instruction. The sentences are `turn_context` and `_public_turn_context` in `messengers/core.py`.
 - A line she starts herself (speaking first, a helper's result) goes to her last chat, which is always a chat of yours.
 

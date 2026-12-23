@@ -85,6 +85,11 @@ class FakeChannel:
         self.typed = 0                  # how often "typing…" was shown here, ever
         self.sends = []                 # one dict per message: its text and what else send() was given
         self.seen = []                  # what the channel showed, in order: a message's text, "typing…", "typing ends"
+        self.past = []                  # what its history holds, the newest first
+
+    async def history(self, limit=100, before=None):
+        for message in self.past[:limit]:
+            yield message
 
     async def send(self, text, allowed_mentions=None, **how):
         self.sends.append({"text": text, "allowed_mentions": allowed_mentions, **how})

@@ -321,14 +321,15 @@ class HerNotes(PublicServer, ServerChannel):
 
     async def test_his_own_turn_in_public_carries_neither_his_display_name_nor_his_handle(self):
         """D5: the text of his turn there (which stays in her history, and so in the next stranger's prompt) and
-        its origin carry no name of his with "never"; with "display" only the origin has his display name."""
+        its origin carry no name of his with "never"; with "display" only the origin has his display name. The note
+        has his handle once, where it lists whom she may call on."""
         [his] = await self.pinged_in_lobby(OWNER, "hi from me in public", at=1000)
         [theirs] = await self.pinged_in_lobby(STRANGER, "who was that?", at=1001)
         self.assertEqual(his["text"], "[Discord: 他本人] hi from me in public")
         self.assertEqual(his["origin"]["speaker"], {"id": str(OWNER.id), "name": "", "owner": True})
         for part in (his["text"], his["context"], json.dumps(his["origin"], ensure_ascii=False)):
             self.assertNotIn("Sam", part)
-            self.assertNotIn("example123", part)
+            self.assertNotIn("example123", part.replace("@example123（他本人）", ""))
         # anyone else's name on the message she answers is data there, as on a background line
         self.assertEqual(theirs["text"], "[Discord: 「Lurker」 (@lurker)] who was that?")
         self.assertEqual(theirs["origin"]["speaker"]["name"], "Lurker")
@@ -337,7 +338,7 @@ class HerNotes(PublicServer, ServerChannel):
         [his] = await self.pinged_in_lobby(OWNER, "and now?", at=2000)
         self.assertEqual(his["text"], "[Discord: 他本人] and now?")
         self.assertEqual(his["origin"]["speaker"]["name"], "Sam")
-        self.assertNotIn("example123", json.dumps(his, ensure_ascii=False))
+        self.assertNotIn("example123", json.dumps(his, ensure_ascii=False).replace("@example123（他本人）", ""))
         # his own server is as it was: a message there has the plain tag
         [home] = await self.mention(FRIEND, "hi", at=3000)
         self.assertEqual(home["text"], "[Discord: Kiri (@kiri)] hi")

@@ -902,6 +902,13 @@ class DiscordWorld:
         if found and method == "POST" and found.group(2) == "/typing":
             refused = self._refusal(found.group(1))
             return (*refused, {}) if refused else (204, None, {})
+        if found and method == "GET" and found.group(2) == "/messages":
+            cid = found.group(1)
+            if self.channels[cid].get("guild_id") and not (
+                    self.permissions(cid, self.me["id"]) & READ_MESSAGE_HISTORY):
+                return 200, [], {}         # Discord answers with no messages, not with a refusal
+            kept = [m for mid, m in self.messages.items() if m["channel_id"] == cid and mid not in self.deleted]
+            return 200, sorted(kept, key=lambda m: int(m["id"]), reverse=True)[:50], {}
         if found and method == "POST" and found.group(2) == "/messages":
             return self._create_message(found.group(1), request)
         self.unmodeled.append(f"{method} {path}")

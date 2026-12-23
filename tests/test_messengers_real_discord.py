@@ -731,11 +731,11 @@ class Companions(RealDiscord):
         self.assertEqual(await self.dm(self.other_bot, "beep"), [])
         self.assertEqual(self.world.posts(), [])
 
-    async def test_in_a_channel_open_to_everyone_a_companion_is_answered_with_a_reply_that_pings_nobody(self):
+    async def test_in_a_channel_open_to_everyone_a_companion_is_answered_with_a_reply_that_pings_it(self):
         [turn] = await self.mention(self.side, self.other_bot, "hi there")
         [reply] = self.world.her_messages(self.side)
         self.assertEqual(reply.body["message_reference"]["message_id"], int(self.said["id"]))
-        self.assertEqual(self.world.pinged(reply), {"users": [], "roles": [], "everyone": False})
+        self.assertEqual(self.world.pinged(reply), {"users": [self.other_bot["id"]], "roles": [], "everyone": False})
 
 
 # ───────────────────────────── (7) long answers and refusals ─────────────────────────────
@@ -1360,7 +1360,7 @@ class MoreOfTheSeries(RealDiscord):
         [person] = await self.mention(self.lobby, self.stranger, "hello", at=1400)
         self.assertIn("beep 2", person["context"])                 # the one past the streak is a line of the room
         self.assertEqual(len(await self.mention(self.lobby, self.other_bot, "beep 3", at=1500)), 1)
-        self.assertTrue(all(self.world.pinged(r)["users"] in ([], [self.stranger["id"]])
+        self.assertTrue(all(self.world.pinged(r)["users"] in ([self.other_bot["id"]], [self.stranger["id"]])
                             for r in self.world.her_messages(self.lobby)))
 
 
