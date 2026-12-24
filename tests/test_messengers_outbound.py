@@ -622,7 +622,8 @@ class PostCheck(Checked):
             lock = self.outbox.turns[turn_id].lock
             ending = asyncio.create_task(self.outbox.on_event("end", {"turn_id": turn_id}))
             # the turn is given up while the advisor has not answered: it waits behind the "end" in flight
-            await until(lambda: len(lock._waiters or ()) == 1, "the turn to be given up behind its check", 10)
+            await until(lambda: len(lock._waiters or ()) == 1 and not self.lobby.typing_now,
+                        "the turn to be given up behind its check, and \"typing…\" to go", 10)
             # given up: the indicator is gone, and the next turn waits for the event that is still in flight
             self.assertEqual((self.lobby.typing_now, list(self.outbox.turns)), (0, [turn_id]))
             released.set()
