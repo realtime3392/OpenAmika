@@ -19,6 +19,7 @@ from test_wipe_proxy import SOURCE, Connection, FakeHTTP, HTTPException, Request
 
 TREE = ast.parse(SOURCE.read_text(encoding='utf-8'))
 WANTED = {'_build_f_session_busy', '_retire_wiped_sessions', 'build_f_wipe', 'build_f_reset', 'ws_dialog',
+          '_dialog_run', '_dialog_work',
           '_reset_options', '_wait_sessions_idle', '_brain_refusal', '_build_f_control', 'build_f_unlock',
           'build_f_select_models', 'build_f_conversation_get', 'build_f_conversation_set'}
 
@@ -165,6 +166,8 @@ class TruthfulSessionTests(Gateway):
             async def receive(self):
                 if self.queue:
                     return self.queue.pop(0)
+                while not sent:                      # the socket is read ahead: the control ends once both are handled
+                    await asyncio.sleep(0)
                 ns['_wipe_in_progress'] = False
                 return {'type': 'websocket.disconnect'}
         self.ns['DialogSession'] = FakeDialog

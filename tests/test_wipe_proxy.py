@@ -152,7 +152,7 @@ class WipeProxyTests(unittest.IsolatedAsyncioTestCase):
                    '_dialog_owner': None,                      # who holds her session: "pet" or "page"
                    'vision_note_her_speech': lambda s: None}   # vision hook in the audio receipt path
         self.tree = ast.parse(SOURCE.read_text(encoding='utf-8'))
-        wanted = {'_build_f_session_busy', '_retire_wiped_sessions', 'build_f_wipe', 'ws_dialog',
+        wanted = {'_build_f_session_busy', '_retire_wiped_sessions', 'build_f_wipe', 'ws_dialog', '_dialog_run', '_dialog_work',
                   '_reset_options', '_wait_sessions_idle', '_brain_refusal', 'build_f_reset'}
         nodes = [copy.deepcopy(n) for n in self.tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name in wanted]
         for node in nodes:

@@ -4917,6 +4917,107 @@ _dialog_active = False
 _dialog_owner = None       # who holds it: "pet" (her desktop window: /ws/dialog?pet=1) or "page" (a browser tab)
 
 
+async def _dialog_work(ws, session, inbox):
+    """The session's own side of /ws/dialog: connect her brain and voice, then answer what the page sends, in order."""
+    await asyncio.gather(session.hane.connect(), session.tts.connect())
+    session._connecting = False
+    await ws.send_json({"type": "ready", "sample_rate": DialogSession.SAMPLE_RATE,
+                        "frame_samples": DialogSession.FRAME_SAMPLES,
+                        "format": "pcm_s16le_mono", "brain": session.hane._connected,
+                        "tts": session.tts._connected})
+    # TELEMETRY_SPEC §1.2: re-send the stored round timelines to a reconnected browser
+    resend = getattr(session, "_tl_resend_all", None)
+    if resend is not None:
+        resend()
+    while True:
+        msg = await inbox.get()
+        if msg.get("type") == "websocket.disconnect":
+            break
+        if session._wipe_retired:
+            break
+        if _wipe_in_progress:
+            # Her playback acks still count during a control: they start nothing, and dropping one left her clip
+            # "playing" forever, so every later wipe or model switch answered "busy" (2026-11-09).
+            kind = None
+            if msg.get("text") is not None:
+                try:
+                    peek = json.loads(msg["text"])
+                    kind = peek.get("type") if isinstance(peek, dict) else None
+                except json.JSONDecodeError:
+                    pass
+            if kind not in ("tts_playing", "tts_finished"):
+                await session._send({"type": "ai_error", "message": "A service control is in progress. This input was not sent; try again when it finishes."})
+                continue
+        session._input_busy = True
+        if msg.get("text") is not None:
+            try:
+                data = json.loads(msg["text"])
+            except json.JSONDecodeError:
+                session._input_busy = False
+                continue
+            if not isinstance(data, dict):
+                session._input_busy = False
+                continue
+            kind = data.get("type")
+            if kind in ("text", "inject"):
+                await session.on_text(data)
+            elif kind == "context_inject":
+                await session.queue_context(data)
+            elif kind == "settings":
+                session.voice_output = bool(data.get("voice_output", True))
+            elif kind == "reset":
+                session._reset_utterance()
+            elif kind == "stop":
+                await session.force_stop()
+            elif kind == "tts_playing":
+                await session.on_frontend_tts_playing(data)
+            elif kind == "tts_finished":
+                await session.on_frontend_tts_finished(data)
+            elif kind == "timeline_reset":
+                session._tl_reset()
+        elif msg.get("bytes") is not None:
+            await session.feed_pcm(msg["bytes"])
+        session._input_busy = False
+
+
+async def _dialog_run(ws, session, grace_s=2.0, may_wait=10_000):
+    """Serve the session until the page goes away. The socket is read apart from the work on what it says: one slow
+    step (a speech recognition of 219 s, 2026-12-22) otherwise hid that the page had gone, and every reconnect was told
+    that OpenAmika is open in another tab. Work that still runs when the page goes gets grace_s to finish, less than
+    the 2.5 s after which the Use page connects again. A page whose sound piles up behind slow work, past may_wait
+    messages (minutes of it), is let go too: it reconnects."""
+    inbox, let_go = asyncio.Queue(), False
+
+    async def read():
+        nonlocal let_go
+        while True:
+            msg = await ws.receive()
+            gone = msg.get("type") == "websocket.disconnect"
+            if inbox.qsize() >= may_wait and not gone:
+                let_go = True
+                logger.warning(f"[dlg {session._peer}] too much waits behind her unfinished work; the page is let go")
+                await ws.close(code=1013)
+                return
+            inbox.put_nowait(msg)
+            if gone:
+                return
+
+    reader, work = asyncio.create_task(read()), asyncio.create_task(_dialog_work(ws, session, inbox))
+    try:
+        await asyncio.wait({reader, work}, return_when=asyncio.FIRST_COMPLETED)
+        if not (work.done() or let_go):
+            await asyncio.wait({work}, timeout=grace_s)
+            if not work.done():
+                logger.warning(f"[dlg {session._peer}] the page went away; her unfinished work on it is dropped")
+    finally:
+        reader.cancel()
+        work.cancel()
+        ended = await asyncio.gather(reader, work, return_exceptions=True)
+    for error in ended:
+        if isinstance(error, Exception):
+            raise error
+
+
 @app.websocket("/ws/dialog")
 async def ws_dialog(ws: WebSocket):
     global _dialog_active, _dialog_owner
@@ -4944,65 +5045,7 @@ async def ws_dialog(ws: WebSocket):
         session._input_busy = False
         session._wipe_retired = False
         _dialog_sessions.add(session)
-        await asyncio.gather(session.hane.connect(), session.tts.connect())
-        session._connecting = False
-        await ws.send_json({"type": "ready", "sample_rate": DialogSession.SAMPLE_RATE,
-                            "frame_samples": DialogSession.FRAME_SAMPLES,
-                            "format": "pcm_s16le_mono", "brain": session.hane._connected,
-                            "tts": session.tts._connected})
-        # TELEMETRY_SPEC §1.2: re-send the stored round timelines to a reconnected browser
-        resend = getattr(session, "_tl_resend_all", None)
-        if resend is not None:
-            resend()
-        while True:
-            msg = await ws.receive()
-            if msg.get("type") == "websocket.disconnect":
-                break
-            if session._wipe_retired:
-                break
-            if _wipe_in_progress:
-                # Her playback acks still count during a control: they start nothing, and dropping one left her clip
-                # "playing" forever, so every later wipe or model switch answered "busy" (2026-11-09).
-                kind = None
-                if msg.get("text") is not None:
-                    try:
-                        peek = json.loads(msg["text"])
-                        kind = peek.get("type") if isinstance(peek, dict) else None
-                    except json.JSONDecodeError:
-                        pass
-                if kind not in ("tts_playing", "tts_finished"):
-                    await session._send({"type": "ai_error", "message": "A service control is in progress. This input was not sent; try again when it finishes."})
-                    continue
-            session._input_busy = True
-            if msg.get("text") is not None:
-                try:
-                    data = json.loads(msg["text"])
-                except json.JSONDecodeError:
-                    session._input_busy = False
-                    continue
-                if not isinstance(data, dict):
-                    session._input_busy = False
-                    continue
-                kind = data.get("type")
-                if kind in ("text", "inject"):
-                    await session.on_text(data)
-                elif kind == "context_inject":
-                    await session.queue_context(data)
-                elif kind == "settings":
-                    session.voice_output = bool(data.get("voice_output", True))
-                elif kind == "reset":
-                    session._reset_utterance()
-                elif kind == "stop":
-                    await session.force_stop()
-                elif kind == "tts_playing":
-                    await session.on_frontend_tts_playing(data)
-                elif kind == "tts_finished":
-                    await session.on_frontend_tts_finished(data)
-                elif kind == "timeline_reset":
-                    session._tl_reset()
-            elif msg.get("bytes") is not None:
-                await session.feed_pcm(msg["bytes"])
-            session._input_busy = False
+        await _dialog_run(ws, session)
     except WebSocketDisconnect:
         pass
     except Exception:

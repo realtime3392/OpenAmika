@@ -1082,7 +1082,7 @@ class BackgroundInstallTests(InstallCase):
 SOURCE = ROOT / "speech" / "api.py"
 TREE = ast.parse(SOURCE.read_text(encoding="utf-8"))
 ROUTES = {"_pet_guard", "_pet_json", "_pet_session_gone", "pet_state", "pet_open", "pet_close", "pet_install",
-          "ws_dialog"}
+          "ws_dialog", "_dialog_run", "_dialog_work"}
 STATE = {"_pet_busy", "_PET_BUSY"}
 
 
