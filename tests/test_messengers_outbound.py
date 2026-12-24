@@ -575,7 +575,7 @@ class PostCheck(Checked):
         self.assertEqual(seen, [[], [], ["oh!\nsmaller numbers"]])
         self.assertEqual([ask.line for ask in advisor_fake.asks], ["oh!\nsmaller numbers"])
         self.assertEqual((self.brain.protects, self.brain.spoken), (1, [turn_id]))
-        advisor_fake.p = 0.9                                              # a problem: nothing of the turn goes out
+        advisor_fake.p = 0.9                      # a problem: nothing of the next turn joins what was posted before
         seen, _ = await self.a_turn(self.lobby, self.QUICK_THEN_REPLY, author=COMPANION)
         self.assertEqual(seen[-1], ["oh!\nsmaller numbers"])
 
