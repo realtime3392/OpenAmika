@@ -15,7 +15,8 @@ Only programs on this PC may call it (local_callers_only): a request that names 
 Origin header (a web page), is refused, and each POST needs the header X-Build-F-Action: messengers and a JSON body.
 
 Text only: no TTS, no stage. A message from an allowed user becomes one brain turn; her quick line
-(surface) and her real reply (deep) go out as plain messages, split to the platform's limit. The turn is
+(surface) and her real reply (deep) go out as two messages, to a bot as one (Chat.one_message), split to the
+platform's limit. The turn is
 "protected" in the brain once her first message is delivered (what the first TTS audio does on stage).
 Turns she starts herself (a reflection making her speak first, a helper's result) reach the chat she last
 talked in. Her commands are serialized: one turn at a time, in the order the messages came, except that a

@@ -95,7 +95,8 @@ your next turn in that channel and can be put to whoever decides about joining i
 speaks, and she never pings a bot: an `@handle` of a bot in her words stays plain text, and her note on a bot's turn
 says it is a bot account and that an @ does not reach it. What she says to a bot account goes out as one
 message, her quick line and her real reply joined, when her turn ends: a bot answers the first message it receives,
-and would answer her quick line before her real reply is there. People still get the two.
+and would answer her quick line before her real reply is there. Only a text over 2000 characters is still split.
+People still get the two.
 
 ## Listening in server channels
 
