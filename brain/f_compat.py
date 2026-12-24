@@ -29,8 +29,9 @@ What these servers do not have in common, and how each is handled here:
 - Cost. A server of your own charges nothing: the ledger books these calls at zero, as it does Ollama's. An https
   server that reports its charge in the usage object (reported_charge) is booked at it, cost source "provider". One
   that lists its prices beside its models has them read at detect (f_prices): they give the reservation, and the
-  cost of a call that reports no charge, "price_table". Any other is booked at zero, "unreported", and as no price
-  is known before a call, its reservation is a placeholder.
+  cost of a call that reports no charge, "price_table"; one that ends unfinished and without usage has no cost,
+  "unavailable", and f_settle estimates it. Any other is booked at zero, "unreported", and as no price is known
+  before a call, its reservation is a placeholder.
 - JSON mode. LM Studio refuses ``response_format: json_object``, so none is sent; the writer's prompt asks for JSON.
 - Parameters. A 400 naming ``max_completion_tokens`` or ``stream_options`` adapts the request once and is
   remembered per server. A refused request generated nothing, so this is not a retry of a call that ran.
@@ -577,6 +578,7 @@ class CompatClient(OpenRouterClient):
         return handle, receipt
 
     def _usage(self, receipt, embedding):
+        finished = receipt.pop("_finished", True)
         raw = receipt.get("raw_usage") or {}
         counts = {k: raw[k] if isinstance(raw.get(k), int) and not isinstance(raw.get(k), bool) and raw[k] >= 0 else 0
                   for k in ("prompt_tokens", "completion_tokens")}
@@ -587,7 +589,12 @@ class CompatClient(OpenRouterClient):
             # No charge in the answer, but the price is known: these token counts at that price.
             charge, basis = price_cost(receipt["price"], raw)
             source = "price_table"
-        receipt["raw_usage"] = dict(counts, cost=0.0 if charge is None else charge)
+        if source == "unreported" and receipt.get("price") and not finished:
+            # It ended before its usage came (cancelled, a dropped stream), and this server charges for it: the cost is
+            # missing, not zero, so that f_settle estimates it as it does an unfinished OpenRouter call.
+            receipt["raw_usage"], source = {}, "unavailable"
+        else:
+            receipt["raw_usage"] = dict(counts, cost=0.0 if charge is None else charge)
         usage = normalize_usage(receipt["raw_usage"], embedding=embedding)
         usage["cost_source"] = source
         if basis:
@@ -596,6 +603,7 @@ class CompatClient(OpenRouterClient):
 
     def _settle(self, handle, receipt, started, done, cancelled, error, *, embedding=False, drained=False):
         think = receipt.pop("_think", None)   # a filter is not JSON; the receipt is archived
+        receipt["_finished"] = done and not cancelled       # for _usage, which takes it out again
         if done and not cancelled and think is not None and think.state == "thinking":
             receipt["reasoning_unfinished"] = True
             with contextlib.suppress(Exception):    # a console that cannot write the model's name: the call still settles
