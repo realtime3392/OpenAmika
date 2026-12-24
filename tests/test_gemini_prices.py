@@ -221,6 +221,32 @@ class TransportTests(unittest.TestCase):
             finally:
                 made.memory.close()
 
+    def test_a_call_that_broke_off_is_estimated_not_booked_at_zero(self):
+        with tempfile.TemporaryDirectory() as folder:
+            made = roles(Path(folder) / "her", compat_base=GEMINI)
+            try:
+                (made.root / "config/hosted_prices.json").write_text(json.dumps(TABLE), encoding="utf-8")
+                save_compat_config(made.root, {"base_url": GEMINI, "models": [{"name": "models/gemini-4-neon"}]})
+                made.manager.reload_compat()
+                finished = Reply({"model": "models/gemini-4-neon", "usage": {"completion_tokens": 1, "prompt_tokens": 1000, "total_tokens": 1066},
+                                  "choices": [{"message": {"role": "assistant", "content": "1"}, "finish_reason": "stop"}]})
+
+                def call():
+                    made.g["F_ROLE_COMPLETE"]("surface", [{"role": "user", "content": "u"}], option="surface:compat:models/gemini-4-neon")
+                made.http.script = lambda url, body: finished
+                call()
+                made.http.script = lambda url, body: ConnectionResetError("broke off")
+                with self.assertRaises(ConnectionResetError):
+                    call()
+                with made.meter.read_connection() as conn:
+                    row = conn.execute("SELECT * FROM requests ORDER BY rowid DESC").fetchone()
+                self.assertEqual((row["status"], row["cost_usd"], row["cost_source"], row["estimate_basis"]),
+                                 ("unknown", None, "unavailable", "recent_mean"))
+                # the input of the finished call, at the dearest input rate listed (a cache write)
+                self.assertAlmostEqual(row["estimated_unrecorded_usd"], 1000 * 3.75 / 1e6, places=12)
+            finally:
+                made.memory.close()
+
 
 class CatalogToolTests(unittest.TestCase):
     def test_the_three_standard_text_skus_make_a_price(self):

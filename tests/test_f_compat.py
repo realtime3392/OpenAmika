@@ -345,6 +345,27 @@ class ClientTests(unittest.TestCase):
         self.assertEqual(reserved[3], 0.00001)                                # no price known: the placeholder
         json.dumps(receipts)                                                  # the archive must be able to write them
 
+    def test_an_unfinished_call_without_usage_has_no_cost_where_a_price_is_known(self):
+        hosted = {"base_url": "https://api.example.com/v1", "models": [{"name": "local-model"}]}
+        priced = dict(hosted, prices={"local-model": {"input": 1.0, "cache_read": 1.0, "output": 2.0}})
+        counts, dropped = {"prompt_tokens": 10, "completion_tokens": 3}, sse("status: ok")[:-1]        # no [DONE]
+        for server, lines, cost, source, kept in (
+                (priced, dropped, None, "unavailable", {}),
+                (priced, sse("status: ok", usage=counts)[:-1], 0.000016, "price_table", dict(counts, cost=0.000016)),
+                (priced, sse("status: ok", usage={"cost": 0.5})[:-1], 0.5, "provider",
+                 {"prompt_tokens": 0, "completion_tokens": 0, "cost": 0.5}),
+                (hosted, dropped, 0.0, "unreported", {"prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0}),
+                (SERVER, dropped, 0.0, "local", {"prompt_tokens": 0, "completion_tokens": 0, "cost": 0.0})):
+            self.http.responses = [Response(lines=lines)]
+            with self.assertRaises(f_compat.OpenRouterError):
+                list(self.make(server["base_url"]).stream(compat_role_config(server, "local-model", "surface"),
+                                                          [{"role": "user", "content": "u"}]))
+            receipt = self.receipts[-1][1]
+            self.assertEqual((receipt["status"], receipt["cost_usd"], receipt["usage"]["cost_source"], receipt["raw_usage"]),
+                             ("unknown", cost, source, kept))
+            self.assertEqual(receipt["usage_complete"], cost is not None)
+            json.dumps(receipt)
+
     def test_a_published_price_belongs_to_the_server_that_was_detected(self):
         hosted, price = "https://api.example.com/v1", {"input": 1.0, "cache_read": 1.0, "output": 2.0}
         compat = {"base_url": hosted, "prices": {"big": price}, "models": [
@@ -1041,6 +1062,37 @@ class TwoServersEndToEnd(unittest.TestCase):
         self.assertGreater(row["reservation_usd"], row["cost_usd"])
         option = next(o for o in self.manager.get()["options"]["surface"] if o["key"] == "surface:compat:fast")
         self.assertIn("counted from its list price", option["description"])
+
+    def test_a_cancelled_call_at_a_list_price_is_estimated_as_one_on_openrouter_is(self):
+        config = json.loads((self.root / "config" / f_compat.CONFIG_NAME).read_text(encoding="utf-8"))
+        priced = dict(config, prices={"fast": {"input": 2.0, "cache_read": 0.5, "output": 10.0}})
+        hosted = lambda base_url: False                                  # the stand-in, taken as a hosted server
+
+        def cancelled(config):
+            """The ledger's row and the receipt of a call that is stopped after its first words."""
+            save_compat_config(self.root, config)
+            self.manager.reload_compat()
+            words = self.g["_pick_stream"]({"user_content": "u", "_f_phase": "surface"},
+                                           self.g["AVAILABLE_MODELS"]["surface:compat:fast"])
+            next(words)
+            words.close()
+            with self.meter._connect() as conn:
+                row = conn.execute("SELECT * FROM requests ORDER BY rowid DESC").fetchone()
+            receipt = json.loads((self.root / "memory_f/compat_receipts" / (row["id"] + ".json")).read_text(encoding="utf-8"))
+            self.assertEqual((row["status"], receipt["status"], receipt["cost_usd"]), ("cancelled", "cancelled", row["cost_usd"]))
+            return row
+        with patch.object(f_compat, "is_local", hosted), patch.object(f_roles, "is_local", hosted):
+            row = cancelled(priced)                                      # nothing to compare with yet: the reservation
+            self.assertEqual((row["cost_usd"], row["cost_source"], row["pricing_status"], row["settlement_status"]),
+                             (None, "unavailable", "missing_usage", "no_id"))
+            self.assertEqual((row["estimate_basis"], row["estimated_unrecorded_usd"]), ("reservation_bound", row["reservation_usd"]))
+            self.turn("surface", "fast")
+            row = cancelled(priced)                                      # the input of the finished call, 5 tokens
+            self.assertEqual((row["cost_usd"], row["estimate_basis"]), (None, "recent_mean"))
+            self.assertAlmostEqual(row["estimated_unrecorded_usd"], 5 * 2.0 / 1e6, places=12)
+            row = cancelled(config)                                      # no price is known: zero, as before
+            self.assertEqual((row["cost_usd"], row["cost_source"], row["estimated_unrecorded_usd"]), (0.0, "snapshot_rates", None))
+        self.assertEqual(self.meter.summary()["active_requests"], 0)
 
     def test_a_server_that_is_down_fails_only_its_own_role(self):
         self.config(big_url=unused_url())

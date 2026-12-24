@@ -721,18 +721,20 @@ prompt: unlike Ollama, this transport cannot set the context window, so the serv
   `surface` and `deep`.
 - These calls are booked at zero cost and with no cache share, as Ollama's are (cost source `local`). A hosted
   API that puts its charge in the usage object is booked at that charge (cost source `provider`): xAI's
-  `cost_in_usd_ticks` (10¹⁰ ticks to the dollar), or a `cost` in dollars as OpenRouter gives it. Any other `https`
-  server's calls are booked at zero, marked `unreported`, and its bill is on its own account; the budget cannot stop
-  a call to it beforehand, since no price is known here before the call. Tokens are zero when the server reports no
-  usage. Receipts go to `memory_f/compat_receipts/`.
+  `cost_in_usd_ticks` (10¹⁰ ticks to the dollar), or a `cost` in dollars as OpenRouter gives it. One that reports no
+  charge but has a known price is booked from that (next two points). Any other `https` server's calls are booked at zero,
+  marked `unreported`, and its bill is on its own account; the budget cannot stop a call to it beforehand, since no
+  price is known here before the call. Tokens are zero when the server reports no usage. Receipts go to
+  `memory_f/compat_receipts/`.
 - **List prices.** A hosted API may list its prices beside its models (xAI's `GET /models` does, in ticks per
   token). *Detect models* reads them and keeps them as `prices` in `config/openai_compat.json`; detect again to
   refresh them, and once after an update to get them. They belong to the detected address: an entry with another
   `base_url` has none, and neither has a server on plain `http`. They give the reservation before a call (the
   request's bytes and the answer budget at the dearest rate: an estimate, since thinking may be billed beyond
   `max_tokens`). A call whose answer carries no charge is booked from them and its token counts (cost source
-  `price_table`; `usage.price_basis` in the receipt has the counts and the rates). The arithmetic is in
-  `brain/f_prices.py`.
+  `price_table`; `usage.price_basis` in the receipt has the counts and the rates). One that ends unfinished and
+  without usage (cancelled, a dropped stream) has no recorded cost (`unavailable`) and is estimated, as an unfinished
+  OpenRouter call is (`brain/f_settle.py`). The arithmetic is in `brain/f_prices.py`.
 - **Google's Gemini API** (`https://generativelanguage.googleapis.com/v1beta/openai`, with a key from Google AI
   Studio) neither reports a charge nor lists prices, so `config/hosted_prices.json` holds reviewed ones, by host and
   model: `gemini-3.8-flash` and `gemini-4-argon`, `-carbon`, `-hydrogen` and `-neon`, at the standard text rates,
