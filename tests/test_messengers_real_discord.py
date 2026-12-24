@@ -1374,7 +1374,7 @@ class StreamedByEditing(RealDiscord):
         await self.edit(self.said, "")
         [turn] = await self.mention(self.lobby, self.stranger, "what did kiri say?")
         self.assertNotIn("never mind this", turn["context"])
-        self.assertNotIn("@kiri", turn["context"])
+        self.assertEqual(self.bot.rooms[int(self.lobby)].transcript(self.bot.clock()), ())
 
 
 class MoreOfTheSeries(RealDiscord):
