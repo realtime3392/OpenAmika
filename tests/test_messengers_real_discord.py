@@ -1325,6 +1325,26 @@ class StreamedByEditing(RealDiscord):
         await self.settled()
         self.assertEqual(self.brain.sent, [])
 
+    async def test_who_speaks_while_a_bot_still_writes_is_answered_with_what_it_wrote_so_far(self):
+        said = await self.starts(self.other_bot, "the last train goes at \u258c")
+        [turn] = await self.mention(self.lobby, self.stranger, "what does it say?")
+        self.assertIn("the last train goes at", turn["context"])
+        self.assertNotIn("\u258c", turn["context"])
+        await self.edit(said, "the last train goes at 11")
+        await until(lambda: not self.bot.streams, "the bot to be done")
+        [turn] = await self.mention(self.lobby, self.friend, "when?", at=1100)
+        self.assertEqual(turn["context"].count("the last train goes at"), 1)       # one line, whole now
+        self.assertIn("the last train goes at 11", turn["context"])
+
+    async def test_a_muted_bot_that_still_writes_is_not_heard(self):
+        place = self.bot._place
+        await self.starts(self.other_bot, "the last train goes at \u258c")
+        with mock.patch.object(self.bot, "_place", lambda *at: dataclasses.replace(
+                place(*at), muted=frozenset({int(self.other_bot["id"])}))):
+            [turn] = await self.mention(self.lobby, self.stranger, "what does it say?")
+        self.assertNotIn("the last train", turn["context"])
+        await self.bot.stop()
+
     async def test_a_person_is_read_at_once_whatever_the_message_ends_in(self):
         self.assertEqual(len(await self.mention(self.lobby, self.stranger, "look: \u258c")), 1)
 

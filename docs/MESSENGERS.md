@@ -95,11 +95,13 @@ your next turn in that channel and can be put to whoever decides about joining i
 speaks, and outside a public channel she never pings a bot: an `@handle` of a bot in her words stays plain text, and
 her note on a bot's turn says it is a bot account and that an @ does not reach it. What she says to a bot account goes out as one
 message, her quick line and her real reply joined, when her turn ends: a bot answers the first message it receives,
-and would answer her quick line before her real reply is there. People still get the two.
+and would answer her quick line before her real reply is there. Only a text over 2000 characters is still split.
+People still get the two.
 Some bots stream an answer: they post a first piece and edit it until it is whole. So she reads a bot's message once it
 is finished: when the edit comes that takes away the cursor at its end (`▌`), or, with no cursor, when it was not edited
 for 2 seconds; after 30 seconds as it stands, without the cursor. A line she holds of a channel follows an edit of its
 message, a person's too. An edit is never answered: she answers a message once.
+Whoever speaks to her while a bot still writes is answered with what it has written so far in the context.
 
 ## Listening in server channels
 
