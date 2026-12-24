@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "purpose": "Reviewed list prices for hosted OpenAI-compatible APIs that neither report a charge with each answer nor list their prices beside their models. A model that is not listed here is booked at zero and marked unreported.",
+  "unit": "USD per million tokens",
+  "snapshot_date": "2026-11-22",
+  "servers": {
+    "generativelanguage.googleapis.com": {
+      "provider": "Google Gemini API",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "price_source": "Google Cloud Billing Catalog, service AEFD-7695-64FA (Gemini API): the standard text SKUs of each model. contrib/gemini-prices/update_gemini_prices.py reads them again.",
+      "price_page": "https://ai.google.dev/gemini-api/docs/pricing",
+      "price_date": "2026-11-22",
+      "notes": "Standard tier, text. Thinking is billed as output. Batch, flex and priority tiers, other input kinds, explicit cache storage and grounding are not priced here.",
+      "thinking_tokens": 4096,
+      "thinking_note": "These models think before they answer and count that thinking against max_tokens, without showing it. With her answer budgets alone they often spend all of it and say nothing, so this many tokens are added to each call's max_tokens. A model entry may carry its own figure.",
+      "models": {
+        "gemini-3.8-flash": {
+          "input": 0.75,
+          "cache_read": 0.075,
+          "output": 3.75,
+          "skus": {
+            "input": "4F40-96C8-648E",
+            "cache_read": "A1C3-9773-AA71",
+            "output": "C5EE-B267-EE7E"
+          }
+        },
+        "gemini-4-argon": {
+          "input": 4.0,
+          "cache_read": 0.2,
+          "output": 20.0,
+          "skus": {
+            "input": "708F-91CD-F57A",
+            "cache_read": "3BAA-2686-1015",
+            "output": "1A3C-5BA0-2C48"
+          }
+        },
+        "gemini-4-carbon": {
+          "input": 4.0,
+          "cache_read": 0.2,
+          "output": 20.0,
+          "skus": {
+            "input": "11A8-D415-F085",
+            "cache_read": "928E-2F02-F602",
+            "output": "0D64-5CF1-4B98"
+          }
+        },
+        "gemini-4-hydrogen": {
+          "input": 1.5,
+          "cache_read": 0.075,
+          "output": 7.5,
+          "skus": {
+            "input": "C1CE-B525-5A70",
+            "cache_read": "57EE-D308-69D7",
+            "output": "EE44-9F76-4702"
+          }
+        },
+        "gemini-4-neon": {
+          "input": 3.0,
+          "cache_read": 0.15,
+          "output": 15.0,
+          "skus": {
+            "input": "25D2-14F6-B4CC",
+            "cache_read": "CACD-9ACC-DF95",
+            "output": "2F66-38A2-E6E5"
+          }
+        }
+      }
+    }
+  }
+}

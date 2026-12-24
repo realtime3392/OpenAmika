@@ -2,16 +2,19 @@
 back to.
 
 Each transport knows its prices in its own way: OpenRouter from the reviewed catalog (and the charge it reports),
-Model Studio from the reviewed table in config/pricing.json, a local server charges nothing. Two things are here:
+Model Studio from the reviewed table in config/pricing.json, a local server charges nothing. Three things are here:
 
 - ``snapshot_rates(config)``: the meter's fallback rates for a role config, whatever its transport.
 - A *published price*: a hosted OpenAI-compatible server may list its prices beside its models (xAI does, on
   ``GET /models``). ``published_price`` reads one row of such a list, ``price_bound`` gives the figure reserved
   before a call, and ``price_cost`` prices a finished call from its usage object.
+- A *reviewed price*, for a hosted server that neither lists prices nor reports a charge (Google's Gemini API):
+  ``reviewed_model`` finds it in config/hosted_prices.json. It is used as a published one is.
 
 Everything here is plain data and pure functions, in USD per million tokens, like the reviewed files. No I/O.
 """
 import math
+from urllib.parse import urlsplit
 
 # A published price in ticks per token: 10**10 ticks to the dollar (xAI), so 10**4 ticks per token is $1 a million.
 TICKS_PER_TOKEN_TO_USD_PER_MILLION = 1 / 10 ** 4
@@ -77,6 +80,22 @@ def clean_price(entry):
         if rates is not None and above:
             price["long_context"] = dict(rates, above=above)
     return price
+
+
+def reviewed_model(table, base_url, name):
+    """What the reviewed table (config/hosted_prices.json) holds for a model of the server at base_url: {"price",
+    "thinking_tokens"}, or None. The server is matched by its host name, over https only. Google lists a model as
+    "models/<name>"; the table has the bare name. ``thinking_tokens`` is the answer budget to add for a model that
+    thinks before it answers and counts that against max_tokens: the model's own figure, else the server's, else 0."""
+    parts = urlsplit(base_url)
+    servers = table.get("servers") if isinstance(table, dict) else None
+    server = servers.get(parts.hostname) if isinstance(servers, dict) and parts.scheme == "https" else None
+    models = server.get("models") if isinstance(server, dict) else None
+    entry = models.get(str(name or "").removeprefix("models/")) if isinstance(models, dict) else None
+    price = clean_price(entry)
+    if price is None:
+        return None
+    return {"price": price, "thinking_tokens": _count(entry.get("thinking_tokens", server.get("thinking_tokens"))) or 0}
 
 
 def billed_tokens(usage):

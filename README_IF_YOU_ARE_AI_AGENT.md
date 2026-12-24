@@ -205,7 +205,7 @@ and the interactive map at `/flow`. Socket protocol: [brain/PROTOCOL.md](brain/P
 | `brain/f_roles.py`, `config/llm_roles.json` | the four LLM roles, presets, validated selections |
 | `brain/f_openrouter.py`, `brain/f_ollama.py` | metered OpenRouter / Alibaba transports; the Ollama transport (`config/ollama.json`) |
 | `brain/f_compat.py` | an OpenAI-compatible server (vLLM, llama.cpp, LM Studio, a hosted API) as a role transport (`config/openai_compat.json`, §5.4): detection, plain http only for local addresses, removal of inline thinking, the optional key's binding to its address |
-| `brain/f_prices.py` | prices per token: a hosted server's published prices, the reservation and the cost worked out from them, and the usage ledger's fallback rates for every transport |
+| `brain/f_prices.py`, `config/hosted_prices.json` | prices per token: a hosted server's published or reviewed prices, the reservation and the cost worked out from them, and the usage ledger's fallback rates for every transport |
 | `brain/f_usage.py`, `f_settle.py`, `f_controls.py`, `config/pricing.json` | per-call usage ledger (`retire_dead`: requests no running work will finish), cost settlement, model and meter controls, Unlock, the silence-remarks setting |
 | `brain/f_persona.py` | Setup page persona editing and the OpenRouter key endpoint (writes `brain/.env`) |
 | `brain/f_reset.py` | wipe her memory / reset everything (with backups): one short wait (`wait_s`), `force`, the busy reasons in words; `wipe_offline` for `launch.py --wipe-memory` while she is not running |
@@ -228,7 +228,7 @@ and the interactive map at `/flow`. Socket protocol: [brain/PROTOCOL.md](brain/P
 | `avatar/models/` | Live2D models, one folder each (`Amika/` and the paper doll `Host/` from `setup_tts.py`); `avatar/retarget_motions.py` reuses motions on another model |
 | `servers/openamika-agents`, `servers/openamika-iot` | first-party MCP servers: task agents (Hermes Agent, nanoMuse: `adapters/hermes.py`, `adapters/nanomuse.py`) and the Zigbee smart home |
 | `IoT/` | Windows setup for the smart home (CP210x driver, mosquitto, a zigbee2mqtt serial patch) |
-| `config/` | non-secret settings: `build_f.json` (identity, her clock, memory budgets), `llm_roles.json`, `openrouter_models.json`, `alibaba_models.json`, `pricing.json`, `word_replace.json` (STT fixes, TTS pronunciations), `tools.example.json`, `messengers.example.json` |
+| `config/` | non-secret settings: `build_f.json` (identity, her clock, memory budgets), `llm_roles.json`, `openrouter_models.json`, `alibaba_models.json`, `pricing.json`, `hosted_prices.json`, `word_replace.json` (STT fixes, TTS pronunciations), `tools.example.json`, `messengers.example.json` |
 | `docs/` | `ARCHITECTURE.md`, `PERSONALITY.md`, `TTS.md`, `AVATAR.md`, `TOOLS.md`, `MESSENGERS.md`, `IOT_DISCLAIMER.md`, `LOCAL_24GB.md`, `PET_TRANSPARENCY_TESTING.md`; `measurements/` (a contributor's measurements of the Discord advisors, labelled as that contributor's own) |
 | `tests/` | the offline suite (§10); `test_shipped_copies.py` (rule 7), `test_ci_filter.py` (rule 8) |
 | runtime, git-ignored | `envs/` (environments), `logs/` (`<name>.log` per process, `launcher.log`, `preflight.json`, `instance.json`), `memory_f/` (evidence store, usage ledger, backups), `brain/memories/` (transcript) |
@@ -733,6 +733,14 @@ prompt: unlike Ollama, this transport cannot set the context window, so the serv
   `max_tokens`). A call whose answer carries no charge is booked from them and its token counts (cost source
   `price_table`; `usage.price_basis` in the receipt has the counts and the rates). The arithmetic is in
   `brain/f_prices.py`.
+- **Google's Gemini API** (`https://generativelanguage.googleapis.com/v1beta/openai`, with a key from Google AI
+  Studio) neither reports a charge nor lists prices, so `config/hosted_prices.json` holds reviewed ones, by host and
+  model: `gemini-3.8-flash` and the four Gemini 4 models, at the standard text rates, thinking billed as output. They
+  are used as published prices are, on any entry that runs on that host; a published price wins. A model that is not
+  in the table is booked at zero, `unreported`. The listed models think before they answer and count it against
+  `max_tokens` without showing it, so the table also gives them a thinking budget (`thinking_tokens`, 4096) on top
+  of each role's answer budget; without it she often says nothing. An entry's own `thinking_tokens` wins.
+  `contrib/gemini-prices` reads the prices again from Google's Cloud Billing Catalog.
 - **Model names.** Detect offers what the server lists (a name of up to 200 characters), except a model that is not
   a chat model by its name: `embed`, `whisper`, `tts`, `dall-e`, `moderation` or `rerank` in the last part of it.
   The folders of a path and the publisher before a slash are not looked at. The server is asked for a model by the
@@ -753,7 +761,7 @@ different servers or settings. An entry with only `name` runs on the file's top-
 | `served_name` | the name the server knows the model by, when `name` is your own label. List one served model twice with different options by giving the two entries different `name`s and the same `served_name`. |
 | `base_url` | this entry's server, under the same address rule; without it, the file's top-level `base_url`. No path means `/v1`. The saved key goes to it only if it is the address the key was entered for. |
 | `chat_template_kwargs` | sent as-is in each request for this entry only, for example `{"enable_thinking": false}`. Which keys a server honours is up to it. |
-| `thinking_tokens` | added to the role's answer budget for this entry; 0 means none. |
+| `thinking_tokens` | added to the role's answer budget for this entry; 0 means none. Without it, a model in the reviewed price table gets the table's. |
 
 ```json
 {"base_url": "http://127.0.0.1:8000/v1", "models": [

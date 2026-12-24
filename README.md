@@ -451,8 +451,9 @@ Using an AI coding agent? Point it at [README_IF_YOU_ARE_AI_AGENT.md](README_IF_
   OpenAI-compatible, type its address (and its key, if it asks for one) → Detect models → Use this model. Plain
   `http` is for a server on your PC or your own network; anything else must be `https`. The same size advice
   applies. Her cost tile counts a hosted API's charge when the API reports it with each answer or lists its prices
-  beside its models (xAI does both); any other hosted API's calls show as zero there, and its bill is on its own
-  account.
+  beside its models (xAI does both), or when the model is in OpenAmika's reviewed price table (Google's Gemini API:
+  `gemini-3.8-flash` and the Gemini 4 models); any other hosted API's calls show as zero there, and its bill is on
+  its own account.
 - **Her helpers**: Hermes Agent or nanoMuse run errands for her, and her desk view shows what they do
   ([below](#her-helpers-hermes-and-nanomuse)). Any other MCP server works too, on the Tools page
   ([docs/TOOLS.md](docs/TOOLS.md)).

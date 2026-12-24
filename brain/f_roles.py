@@ -35,7 +35,7 @@ from f_openrouter import (ALIBABA, AlibabaClient, OpenRouterClient, alibaba_base
                           embedding_config, load_alibaba_catalog, load_catalog, role_config)
 from f_ollama import OLLAMA, THINKING_ROLES, OllamaClient, load_ollama_config, ollama_role_config
 from f_compat import (COMPAT, CompatClient, compat_role_config, is_local, ledger_name, listed_price,
-                      load_compat_config, saved_key)
+                      load_compat_config, saved_key, thinking_tokens)
 from f_prices import snapshot_rates
 
 ROLES = ("surface", "deep", "reflection", "memory_write")
@@ -474,10 +474,11 @@ class UnknownOption(ValueError):
 
 
 def _compat_thinks(compat, config):
-    """True when an OpenAI-compatible option reasons before it answers: its entry (or the server) gives it
-    thinking_tokens, or its chat_template_kwargs switch thinking on."""
-    entry = next((m for m in ((compat or {}).get("models") or []) if m.get("name") == config.get("model_id")), {})
-    tokens = entry.get("thinking_tokens", (compat or {}).get("thinking_tokens"))
+    """True when an OpenAI-compatible option reasons before it answers: its entry, the server or the reviewed price
+    table gives it thinking_tokens, or its chat_template_kwargs switch thinking on."""
+    compat = {} if compat is None else compat
+    entry = next((m for m in (compat.get("models") or []) if m.get("name") == config.get("model_id")), {})
+    tokens = thinking_tokens(compat, entry)
     if isinstance(tokens, int) and not isinstance(tokens, bool) and tokens > 0:
         return True
     kwargs = config.get("chat_template_kwargs") or {}

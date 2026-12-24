@@ -29,8 +29,9 @@ What these servers do not have in common, and how each is handled here:
 - Cost. A server of your own charges nothing: the ledger books these calls at zero, as it does Ollama's. An https
   server that reports its charge in the usage object (reported_charge) is booked at it, cost source "provider". One
   that lists its prices beside its models has them read at detect (f_prices): they give the reservation, and the
-  cost of a call that reports no charge, "price_table". Any other is booked at zero, "unreported", and as no price
-  is known before a call, its reservation is a placeholder.
+  cost of a call that reports no charge, "price_table". A model in the reviewed table config/hosted_prices.json
+  (Google's Gemini API) is priced the same way. Any other is booked at zero, "unreported", and as no price is known
+  before a call, its reservation is a placeholder.
 - JSON mode. LM Studio refuses ``response_format: json_object``, so none is sent; the writer's prompt asks for JSON.
 - Parameters. A 400 naming ``max_completion_tokens`` or ``stream_options`` adapts the request once and is
   remembered per server. A refused request generated nothing, so this is not a retry of a call that ran.
@@ -56,11 +57,12 @@ from f_memory import _write
 from f_ollama import ANSWER_TOKENS
 from f_openrouter import (MAX_OUTPUT_TOKENS, OpenRouterClient, OpenRouterError, ROLES, _merge, first_line,
                           normalize_usage)
-from f_prices import ceiling, clean_price, price_bound, price_cost, published_price
+from f_prices import ceiling, clean_price, price_bound, price_cost, published_price, reviewed_model
 from f_usage import _label
 
 COMPAT = "openai_compat"
 CONFIG_NAME = "openai_compat.json"
+PRICES_NAME = "hosted_prices.json"              # reviewed prices of hosted APIs that list none themselves
 KEY_ENV = "OPENAI_COMPAT_API_KEY"
 DEFAULT_URL = "http://127.0.0.1:1234/v1"       # LM Studio's default; llama.cpp and vLLM differ only in the port
 ADDRESS_NEEDED = "The server address must look like http://127.0.0.1:1234/v1 or https://host/v1, with no credentials"
@@ -244,7 +246,8 @@ def _model_row(row):
 
 
 class _Read(dict):
-    """The config as load_compat_config read it. key_stamp: the number of the key that was in force then."""
+    """The config as load_compat_config read it. key_stamp: the number of the key that was in force then. reviewed:
+    the reviewed price table beside it, which is not part of the config and is never saved with it."""
 
 
 def load_compat_config(root):
@@ -273,6 +276,10 @@ def load_compat_config(root):
     if prices:
         config["prices"] = prices
     config.key_stamp = stamp
+    try:
+        config.reviewed = json.loads((path.parent / PRICES_NAME).read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        config.reviewed = None          # no table: such a server's calls are booked as unreported
     return config
 
 
@@ -425,13 +432,28 @@ def reported_charge(usage):
     return None
 
 
-def listed_price(compat, entry):
-    """The price known for a model entry before a call, or None. A server of your own charges nothing, and a
-    published price belongs to the server that was detected: an entry on another server has none."""
+def _reviewed(compat, entry):
+    """What the reviewed price table holds for a model entry on its own server, or {} (f_prices.reviewed_model)."""
     base = entry.get("base_url") or compat.get("base_url") or DEFAULT_URL
-    if is_local(base) or base != compat.get("base_url"):
+    return reviewed_model(getattr(compat, "reviewed", None), base, entry.get("served_name") or entry.get("name")) or {}
+
+
+def listed_price(compat, entry):
+    """The price known for a model entry before a call, or None. A server of your own charges nothing. A published
+    price belongs to the server that was detected, not to an entry on another one, and it wins over the reviewed
+    table's."""
+    base = entry.get("base_url") or compat.get("base_url") or DEFAULT_URL
+    if is_local(base):
         return None
-    return (compat.get("prices") or {}).get(entry.get("served_name") or entry["name"])
+    published = (compat.get("prices") or {}) if base == compat.get("base_url") else {}
+    return published.get(entry.get("served_name") or entry["name"]) or _reviewed(compat, entry).get("price")
+
+
+def thinking_tokens(compat, entry):
+    """What a model that reasons first spends before its answer budget starts: the entry's own figure, else the
+    config's, else the reviewed price table's for this model; None when nobody gives one."""
+    tokens = entry.get("thinking_tokens", compat.get("thinking_tokens"))
+    return _reviewed(compat, entry).get("thinking_tokens") if tokens is None else tokens
 
 
 def compat_role_config(compat, model_name, role, *, max_tokens=None):
@@ -441,8 +463,7 @@ def compat_role_config(compat, model_name, role, *, max_tokens=None):
     if role not in ROLES or not isinstance(model_name, str) or entry is None:
         raise ValueError("Unknown role, or this server does not list that model (detect models first)")
     answer = ANSWER_TOKENS[role] if max_tokens is None else max_tokens
-    # a model that reasons first spends this before the answer budget starts
-    thinking = entry.get("thinking_tokens", compat.get("thinking_tokens"))
+    thinking = thinking_tokens(compat, entry)
     if isinstance(answer, int) and isinstance(thinking, int) and not isinstance(thinking, bool) and thinking > 0:
         answer = min(answer + thinking, MAX_OUTPUT_TOKENS)
     if isinstance(answer, bool) or not isinstance(answer, int) or not 1 <= answer <= MAX_OUTPUT_TOKENS:
