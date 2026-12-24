@@ -205,6 +205,7 @@ and the interactive map at `/flow`. Socket protocol: [brain/PROTOCOL.md](brain/P
 | `brain/f_roles.py`, `config/llm_roles.json` | the four LLM roles, presets, validated selections |
 | `brain/f_openrouter.py`, `brain/f_ollama.py` | metered OpenRouter / Alibaba transports; the Ollama transport (`config/ollama.json`) |
 | `brain/f_compat.py` | an OpenAI-compatible server (vLLM, llama.cpp, LM Studio, a hosted API) as a role transport (`config/openai_compat.json`, §5.4): detection, plain http only for local addresses, removal of inline thinking, the optional key's binding to its address |
+| `brain/f_prices.py` | prices per token: a hosted server's published prices, the reservation and the cost worked out from them, and the usage ledger's fallback rates for every transport |
 | `brain/f_usage.py`, `f_settle.py`, `f_controls.py`, `config/pricing.json` | per-call usage ledger (`retire_dead`: requests no running work will finish), cost settlement, model and meter controls, Unlock, the silence-remarks setting |
 | `brain/f_persona.py` | Setup page persona editing and the OpenRouter key endpoint (writes `brain/.env`) |
 | `brain/f_reset.py` | wipe her memory / reset everything (with backups): one short wait (`wait_s`), `force`, the busy reasons in words; `wipe_offline` for `launch.py --wipe-memory` while she is not running |
@@ -721,9 +722,17 @@ prompt: unlike Ollama, this transport cannot set the context window, so the serv
 - These calls are booked at zero cost and with no cache share, as Ollama's are (cost source `local`). A hosted
   API that puts its charge in the usage object is booked at that charge (cost source `provider`): xAI's
   `cost_in_usd_ticks` (10¹⁰ ticks to the dollar), or a `cost` in dollars as OpenRouter gives it. Any other `https`
-  server's calls are booked at zero, marked `unreported`, and its bill is on its own account. Either way the budget
-  cannot stop a call to it beforehand: no price is known here before the call. Tokens are zero when the server
-  reports no usage. Receipts go to `memory_f/compat_receipts/`.
+  server's calls are booked at zero, marked `unreported`, and its bill is on its own account; the budget cannot stop
+  a call to it beforehand, since no price is known here before the call. Tokens are zero when the server reports no
+  usage. Receipts go to `memory_f/compat_receipts/`.
+- **List prices.** A hosted API may list its prices beside its models (xAI's `GET /models` does, in ticks per
+  token). *Detect models* reads them and keeps them as `prices` in `config/openai_compat.json`; detect again to
+  refresh them, and once after an update to get them. They belong to the detected address: an entry with another
+  `base_url` has none, and neither has a server on plain `http`. They give the reservation before a call (the
+  request's bytes and the answer budget at the dearest rate: an estimate, since thinking may be billed beyond
+  `max_tokens`). A call whose answer carries no charge is booked from them and its token counts (cost source
+  `price_table`; `usage.price_basis` in the receipt has the counts and the rates). The arithmetic is in
+  `brain/f_prices.py`.
 - **Model names.** Detect offers what the server lists (a name of up to 200 characters), except a model that is not
   a chat model by its name: `embed`, `whisper`, `tts`, `dall-e`, `moderation` or `rerank` in the last part of it.
   The folders of a path and the publisher before a slash are not looked at. The server is asked for a model by the

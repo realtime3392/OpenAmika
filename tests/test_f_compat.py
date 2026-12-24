@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 from _llm_stub import LlmStub, unused_url                           # noqa: E402
 import f_compat                                                     # noqa: E402
 import f_memory                                                     # noqa: E402
+import f_roles                                                      # noqa: E402
 from f_compat import (COMPAT, KEY_ENV, CompatClient, ThinkFilter, compat_base_url, compat_role_config, reported_charge,   # noqa: E402
                       discover, ledger_name, load_compat_config, local_address, save_compat_config, save_key, saved_key,
                       strip_thinking)
@@ -315,6 +316,45 @@ class ClientTests(unittest.TestCase):
                          [("complete", 0.00010435, "provider"), ("complete", 0.0021, "provider"), ("complete", 0.0, "local")])
         self.assertNotIn("reported_charge_exceeds_reservation", self.receipts[0][1]["issues"])
 
+    def test_a_server_that_publishes_its_prices_is_priced_from_them(self):
+        price = {"input": 1.25, "cache_read": 0.2, "output": 2.5}
+        server = {"base_url": "https://api.example.com/v1", "models": [{"name": "local-model"}]}
+        cfg = compat_role_config(dict(server, prices={"local-model": price}), "local-model", "surface")
+        self.assertEqual((cfg["price"], cfg["max_price"]), (price, {"prompt": 1.25, "completion": 2.5, "request": 0.0}))
+        # xAI's shape: thinking beside completion_tokens, cached input in the details
+        usage = {"prompt_tokens": 199, "completion_tokens": 1, "total_tokens": 299,
+                 "prompt_tokens_details": {"cached_tokens": 128}, "completion_tokens_details": {"reasoning_tokens": 99}}
+        self.http.responses = [Response(lines=sse("status: ok", usage=usage)),
+                               Response(lines=sse("status: ok", usage=dict(usage, cost_in_usd_ticks=5000000))),
+                               Response(lines=sse("status: ok")), Response(lines=sse("status: ok", usage=usage))]
+        hosted = self.make("https://api.example.com/v1", "sk-secret")
+        list(hosted.stream(cfg, [{"role": "user", "content": "u"}]))          # no charge reported: the prices
+        list(hosted.stream(cfg, [{"role": "user", "content": "u"}]))          # a reported charge still wins
+        list(hosted.stream(cfg, [{"role": "user", "content": "u"}]))          # no usage at all: nothing to price
+        list(hosted.stream(compat_role_config(server, "local-model", "surface"), [{"role": "user", "content": "u"}]))
+        receipts = [receipt for _, receipt in self.receipts]
+        self.assertEqual([(r["status"], r["usage"]["cost_source"]) for r in receipts],
+                         [("complete", "price_table"), ("complete", "provider"), ("complete", "unreported"),
+                          ("complete", "unreported")])
+        self.assertAlmostEqual(receipts[0]["cost_usd"], 0.00036435, places=12)       # what xAI charged for these counts
+        self.assertEqual([r["cost_usd"] for r in receipts[1:]], [0.0005, 0.0, 0.0])
+        self.assertEqual(receipts[0]["usage"]["price_basis"]["output_tokens"], 100)
+        self.assertEqual((receipts[0]["price"], "price" in receipts[3]), (price, False))
+        reserved = [request["estimated_max_usd"] for request in self.handles]
+        self.assertGreater(reserved[0], (4096 * 1.25 + f_compat.ANSWER_TOKENS["surface"] * 2.5) / 1e6)
+        self.assertEqual(reserved[3], 0.00001)                                # no price known: the placeholder
+        json.dumps(receipts)                                                  # the archive must be able to write them
+
+    def test_a_published_price_belongs_to_the_server_that_was_detected(self):
+        hosted, price = "https://api.example.com/v1", {"input": 1.0, "cache_read": 1.0, "output": 2.0}
+        compat = {"base_url": hosted, "prices": {"big": price}, "models": [
+            {"name": "big"}, {"name": "big-again", "served_name": "big", "base_url": hosted},
+            {"name": "big-elsewhere", "served_name": "big", "base_url": "https://other.example.com/v1"},
+            {"name": "big-at-home", "served_name": "big", "base_url": "http://box:8610/v1"}]}
+        self.assertEqual([m["name"] for m in compat["models"] if "price" in compat_role_config(compat, m["name"], "deep")],
+                         ["big", "big-again"])
+        self.assertNotIn("price", compat_role_config(dict(compat, base_url=BASE), "big", "deep"))   # your own server is free
+
     def test_only_a_well_formed_charge_counts(self):
         self.assertEqual(reported_charge({"cost_in_usd_ticks": 10 ** 10}), 1.0)
         self.assertEqual(reported_charge({"cost_in_usd_ticks": 0}), 0.0)
@@ -338,6 +378,17 @@ class DiscoverTests(unittest.TestCase):
         http.responses = [Response(data={"data": [{"id": "z-model"}, {"id": "text-embedding-3"}, {"id": "a-model"}]})]
         self.assertEqual(discover(http, BASE), [{"name": "a-model"}, {"name": "z-model"}])
         self.assertEqual(http.calls[0][2]["headers"], {})
+
+    def test_discover_collects_the_prices_a_server_publishes(self):
+        http = HTTP()
+        rows = [{"id": "grok-4.3", "prompt_text_token_price": 12500, "cached_prompt_text_token_price": 2000,
+                 "completion_text_token_price": 25000}, {"id": "no-price"}, "not a row",
+                {"id": "text-embedding-3", "prompt_text_token_price": 100, "completion_text_token_price": 100}]
+        http.responses = [Response(data={"data": rows}), Response(data={"data": rows})]
+        prices = {}
+        self.assertEqual(discover(http, BASE, prices=prices), [{"name": "grok-4.3"}, {"name": "no-price"}])
+        self.assertEqual(prices, {"grok-4.3": {"input": 1.25, "cache_read": 0.2, "output": 2.5}})
+        self.assertEqual(discover(http, BASE), [{"name": "grok-4.3"}, {"name": "no-price"}])
 
     def test_only_the_last_part_of_a_name_says_that_it_is_not_a_chat_model(self):
         chat = [r"C:\Users\Watts\models\gemma-3-27b-it-Q4_K_M.gguf", r"D:\llm\embedded-box\qwen3-32b.gguf",
@@ -691,6 +742,19 @@ class RouteTests(unittest.TestCase):
         self.assertEqual(models[1], {"name": "think", "served_name": "m1", "base_url": "http://box:8610/v1",
                                      "chat_template_kwargs": {"enable_thinking": True}})
 
+    def test_a_detect_replaces_the_prices_of_the_server_before_it(self):
+        def detect(base, **price):
+            self.http.responses = [Response(data={"data": [dict({"id": "m1"}, **price)]})]
+            reply = self.web.post("/api/build_f/compat/detect", json={"base_url": base}, headers={"X-Build-F-Action": "compat-detect"})
+            self.assertEqual(reply.status_code, 200)
+            return load_compat_config(self.root)
+        priced = detect("https://api.example.com/v1", prompt_text_token_price=12500, completion_text_token_price=25000)
+        self.assertEqual(priced["prices"], {"m1": {"input": 1.25, "cache_read": 1.25, "output": 2.5}})
+        self.assertIn("price", compat_role_config(priced, "m1", "deep"))
+        dearer = detect("https://api.example.com/v1", prompt_text_token_price=20000, completion_text_token_price=25000)
+        self.assertEqual(dearer["prices"]["m1"]["input"], 2.0)
+        self.assertNotIn("prices", detect("https://other.example.com/v1"))
+
     def test_only_the_page_may_detect(self):
         self.assertEqual(self.web.post("/api/build_f/compat/detect", json={}, headers={
             "X-Build-F-Action": "compat-detect", "Origin": "http://elsewhere"}).status_code, 403)
@@ -959,6 +1023,24 @@ class TwoServersEndToEnd(unittest.TestCase):
                          [("complete", 0.00025, "provider_reported"), ("complete", 0.0, "snapshot_rates"),
                           ("complete", 0.0, "snapshot_rates")])
         self.assertEqual(self.meter.summary()["active_requests"], 0)
+
+    def test_a_call_priced_from_the_servers_list_reaches_the_usage_meter(self):
+        config = json.loads((self.root / "config" / f_compat.CONFIG_NAME).read_text(encoding="utf-8"))
+        save_compat_config(self.root, dict(config, prices={"fast": {"input": 2.0, "cache_read": 0.5, "output": 10.0}}))
+        hosted = lambda base_url: False                                  # the stand-in, taken as a hosted server
+        with patch.object(f_compat, "is_local", hosted), patch.object(f_roles, "is_local", hosted):
+            self.manager.reload_compat()
+            self.turn("surface", "fast")
+        with self.meter._connect() as conn:
+            row = conn.execute("SELECT * FROM requests ORDER BY rowid DESC").fetchone()
+        tokens = json.loads(row["tokens_json"])
+        self.assertGreater(tokens["total_tokens"], 0)
+        self.assertAlmostEqual(row["cost_usd"], (tokens["total_input_tokens"] * 2.0 + tokens["output_tokens"] * 10.0) / 1e6)
+        self.assertEqual((row["status"], row["cost_source"], row["pricing_status"]), ("complete", "price_table", "priced"))
+        self.assertEqual(json.loads(row["pricing_json"])["rates"], {"input": 2.0, "cache_read": 0.5, "output": 10.0})
+        self.assertGreater(row["reservation_usd"], row["cost_usd"])
+        option = next(o for o in self.manager.get()["options"]["surface"] if o["key"] == "surface:compat:fast")
+        self.assertIn("counted from its list price", option["description"])
 
     def test_a_server_that_is_down_fails_only_its_own_role(self):
         self.config(big_url=unused_url())

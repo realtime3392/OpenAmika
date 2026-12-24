@@ -64,7 +64,8 @@ FINAL_STATUSES = ("complete", "drained")
 # Providers that report tokens but no cost; their transport supplies the price-table amount.
 PRICE_TABLE_PROVIDERS = {"alibaba"}
 # An OpenAI-compatible server may put its charge in the usage object (xAI does). Its transport passes that charge as
-# reported_cost_usd only when the server reported one; otherwise the row is priced at its (zero) snapshot rates.
+# reported_cost_usd when the server reported one, or (computed=True) the amount it worked out from the server's list
+# price; otherwise the row is priced at its snapshot rates (zero when no price is known).
 SERVER_REPORTED_PROVIDERS = {"openai_compat"}
 # Prompt cache. Embeddings are never served from a prompt cache; rows written before the
 # per-row ``cache_reported`` flag existed are judged by what their provider normally reports.
@@ -431,9 +432,10 @@ class UsageMeter:
 
     def finish(self, request_id: str, usage: dict | None = None, status: str = "complete", error: Any = None,
                reported_cost_usd: float | None = None, actual_model: str | None = None,
-               actual_provider: str | None = None, provider_request_id: str | None = None) -> dict:
+               actual_provider: str | None = None, provider_request_id: str | None = None,
+               computed: bool = False) -> dict:
         receipt = self._finish(request_id, usage, status, error, reported_cost_usd, actual_model,
-                               actual_provider, provider_request_id)
+                               actual_provider, provider_request_id, computed)
         # After commit and outside the lock: the settlement worker only notes the
         # time and wakes up; a listener can never delay or fail a paid receipt.
         for callback in list(self._finish_listeners):
@@ -444,7 +446,7 @@ class UsageMeter:
         return receipt
 
     def _finish(self, request_id, usage, status, error, reported_cost_usd, actual_model,
-                actual_provider, provider_request_id) -> dict:
+                actual_provider, provider_request_id, computed=False) -> dict:
         # Whoever finishes a request gives up its claim on it, even if the write below fails: a row a finish could
         # not record must not count as active forever (retire_dead takes it).
         with _OPEN_LOCK:
@@ -501,7 +503,7 @@ class UsageMeter:
             cost_source = "snapshot_rates" if cost is not None else "unavailable"
             if (row["provider"] in SERVER_REPORTED_PROVIDERS and reported_cost_usd is not None and reported_valid
                     and normalized["has_usage"]):
-                cost, cost_source = float(reported), "provider_reported"
+                cost, cost_source = float(reported), "price_table" if computed else "provider_reported"
                 pricing_status = "priced" if complete else "partial"
             if row["provider"] in PRICE_TABLE_PROVIDERS and reported_valid and normalized["has_usage"]:
                 # Model Studio returns no charge: the transport priced these exact counts

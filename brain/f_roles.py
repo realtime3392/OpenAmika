@@ -34,8 +34,9 @@ from f_memory import _write
 from f_openrouter import (ALIBABA, AlibabaClient, OpenRouterClient, alibaba_base_url, alibaba_role_config,
                           embedding_config, load_alibaba_catalog, load_catalog, role_config)
 from f_ollama import OLLAMA, THINKING_ROLES, OllamaClient, load_ollama_config, ollama_role_config
-from f_compat import (COMPAT, CompatClient, compat_role_config, is_local, ledger_name, load_compat_config,
-                      saved_key)
+from f_compat import (COMPAT, CompatClient, compat_role_config, is_local, ledger_name, listed_price,
+                      load_compat_config, saved_key)
+from f_prices import snapshot_rates
 
 ROLES = ("surface", "deep", "reflection", "memory_write")
 NATIVE_KEYS = {"surface": "grok-4.3-fast", "deep": "claude-5-sonnet",
@@ -202,10 +203,13 @@ class RoleManager:
                 if key in self.options[role]:
                     continue
                 local = is_local(model.get("base_url") or self.compat["base_url"])
+                cost = ("Local: nothing is charged." if local else
+                        "Its cost is counted from its list price." if listed_price(self.compat, model) else
+                        "Its cost is counted only if it reports one with each answer.")
                 row = {"key": key, "name": f"{model['name']} (OpenAI-compatible server)", "provider": COMPAT,
                        "model_id": model["name"],
                        "description": f"Runs on {model.get('base_url') or 'your own server (Setup → Brain)'}. "
-                                      + ("Local: nothing is charged." if local else "Its cost, if any, is not tracked here.")}
+                                      + cost}
                 try:
                     self.options[role][key] = self._option(role, key, row)
                 except ValueError:
@@ -273,28 +277,8 @@ class RoleManager:
                            max_tokens=row.get("max_tokens"), reasoning_enabled=row.get("reasoning_enabled"))
 
     def _add_price(self, config):
-        if config.get("transport") in (OLLAMA, COMPAT):
-            # Local, or a server whose price is unknown here. A priced (zero) entry keeps the meter's budget gate satisfied.
-            self.meter.pricing["models"][config["transport"] + ":" + _ledger_model(config)] = {
-                "input": 0.0, "output": 0.0, "cache_read": 0.0}
-            return
-        if config.get("transport") == ALIBABA:
-            # Model Studio calls are priced by the transport from the reviewed list price and
-            # recorded as reported cost. These snapshot rates (first tier, peak hours) are what
-            # the meter falls back to, e.g. for f_settle's estimate of a call without usage.
-            base = config["price"]["base"]
-            self.meter.pricing["models"]["alibaba:" + config["model_id"]] = {
-                "input": base["input"], "output": max(base["output"], base.get("output_thinking", 0)),
-                "cache_read": base.get("cache_read", base["input"])}
-            return
-        # Maximum published rates are used only for conservative local estimates.
-        # OR reported usage.cost is the independently recorded actual charge.
-        price = config["max_price"]
-        self.meter.pricing["models"]["openrouter:"+config["model_id"]] = {
-            "input": config["reservation_input_rate"], "output": price["completion"],
-            "cache_read": config["reservation_input_rate"],
-            "cache_write_5m": config["reservation_input_rate"],
-            "cache_write_1h": config["reservation_input_rate"]}
+        key = (config.get("transport") or "openrouter") + ":" + _ledger_model(config)
+        self.meter.pricing["models"][key] = snapshot_rates(config)      # each transport's way is in f_prices
 
     # ---------------------------------------------------------- selections
     def _known(self, selections):
@@ -543,9 +527,11 @@ def install_roles(g, root, memory, meter, scope, local, pricing):
         # Settle billing first. An archive disk error must not erase a paid call.
         transport = receipt.get("transport") or "openrouter"
         # Model Studio reports no cost: its receipt carries the price-table amount. An OpenAI-compatible server's
-        # charge goes to the meter only when the server reported one. Ollama costs nothing.
-        reported = (receipt.get("usage") or {}).get("cost_source") == "provider"
-        extra = ({"reported_cost_usd": receipt.get("cost_usd")} if transport == ALIBABA or (transport == COMPAT and reported)
+        # charge goes to the meter only when the server reported one, or its list price is known (the receipt then
+        # carries the computed amount). Ollama costs nothing.
+        source = (receipt.get("usage") or {}).get("cost_source")
+        extra = ({"reported_cost_usd": receipt.get("cost_usd")} if transport == ALIBABA or (transport == COMPAT and source == "provider")
+                 else {"reported_cost_usd": receipt.get("cost_usd"), "computed": True} if transport == COMPAT and source == "price_table"
                  else {"reported_cost_usd": 0.0} if transport == OLLAMA else {})
         actual = receipt.get("actual_model")
         if transport == COMPAT and actual:
