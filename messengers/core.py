@@ -1038,9 +1038,9 @@ def history_people(present: tuple, his_id=None, his_name: str = "") -> list:
     """Who she may call on in a public place: `present`, the accounts that appear in the channel's history
     (DiscordBot._present), newest first, each once, at most PUBLIC_CALL_MAX. A bot account and he (his_id, marked
     "owner", with no display name but his_name, the one she may say there) are called on like anyone: companions are
-    in such a room to talk to each other, and Place.bot_turns ends a run of answers to bots. Nobody else on the server: a stranger could have her ping whoever is there. A display name
-    two of them share is left empty, so it stands for neither. No "is_bot" in a record: discord_mentions leaves
-    out who has it."""
+    in such a room to talk to each other, and Place.bot_turns ends a run of answers to bots. Nobody else on the
+    server: a stranger could have her ping whoever is there. A display name two of them share is left empty, so it
+    stands for neither. No "is_bot" in a record: discord_mentions leaves out who has it."""
     seen = {}
     for person in present:
         if person.get("handle"):
