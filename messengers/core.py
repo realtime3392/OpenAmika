@@ -1031,13 +1031,14 @@ SPACELESS = "".join(f"{chr(first)}-{chr(last)}" for first, last in (
 
 
 PUBLIC_CALL_MAX = 20               # the most accounts her note in a public place lists as hers to call on
+HISTORY_MESSAGES = 50               # how far back a channel's history says whom she may call on in a public place
 
 
-def history_people(present: tuple, his_id=None) -> list:
+def history_people(present: tuple, his_id=None, his_name: str = "") -> list:
     """Who she may call on in a public place: `present`, the accounts that appear in the channel's history
     (DiscordBot._present), newest first, each once, at most PUBLIC_CALL_MAX. A bot account and he (his_id, marked
-    "owner") are called on like anyone: companions are in such a room to talk to each other, and Place.bot_turns ends
-    a run of answers to bots. Nobody else on the server: a stranger could have her ping whoever is there. A display name
+    "owner", with no display name but his_name, the one she may say there) are called on like anyone: companions are
+    in such a room to talk to each other, and Place.bot_turns ends a run of answers to bots. Nobody else on the server: a stranger could have her ping whoever is there. A display name
     two of them share is left empty, so it stands for neither. No "is_bot" in a record: discord_mentions leaves
     out who has it."""
     seen = {}
@@ -1045,12 +1046,12 @@ def history_people(present: tuple, his_id=None) -> list:
         if person.get("handle"):
             seen.setdefault(str(person["id"]), person)
     people = list(seen.values())[:PUBLIC_CALL_MAX]
-    names = [_as_data(person.get("name")) for person in people]          # as her note shows them
+    his = [his_id not in (None, "") and str(person["id"]) == str(his_id) for person in people]
+    names = [_as_data(his_name if he else person.get("name")) for person, he in zip(people, his)]    # as her note shows
     folded = [name.casefold() for name in names]
     return [{"id": person["id"], "handle": person["handle"],
-             "name": name if folded.count(name.casefold()) == 1 else "",
-             "owner": his_id not in (None, "") and str(person["id"]) == str(his_id)}
-            for person, name in zip(people, names)]
+             "name": name if folded.count(name.casefold()) == 1 else "", "owner": he}
+            for person, name, he in zip(people, names, his)]
 
 
 def discord_mentions(text: str, people: list) -> str:
@@ -1272,7 +1273,7 @@ def _public_turn_context(platform: str, sender: dict, owner: dict, heard: tuple,
                                if _as_data(p.get("name")) not in ("", handle) else "")
                for p, handle in ((p, _as_data(p.get("handle"))) for p in people or []) if handle]
     if any(p.get("owner") for p in people or []):
-        his_name += "例外只有一个：要叫他时，可以用 [点名] 里他的 @账号；"
+        his_name += "例外只有一个：要 @ 提醒他时，可以用 [点名] 里他的 @账号；"
     calling = ("不要写 @账号 来点名任何人；" if not handles
                else "只能用 @账号 点名下面 [点名] 里列出的人，别的人一律不要写 @账号；")
     text = (f"[渠道] 这条是在 {title} 上收到的文字消息：你现在在一个公开的 {title} 社区频道里，这里有很多你不认识的人，"
@@ -2401,6 +2402,8 @@ class Room:
         self.gone = deque(maxlen=settings.context_messages)   # lines pushed out by a newer one, newest last (joined)
         self.edits = {}                # message id -> what one of the lines says since its message was edited
         self.refused = {}              # account id -> its line kept from a message over its cap (record_refused)
+        self.accounts = deque(maxlen=HISTORY_MESSAGES)      # of each message heard in a public place: its author, then
+                                       # whom it mentions, for where Discord gives no history (DiscordBot._present)
 
     def follow(self, settings: ListenSettings) -> None:
         """The settings of its channel that hold now (a save may have changed them since the Room was made): it then
@@ -2417,6 +2420,11 @@ class Room:
             if len(kept) != len(lines):
                 lines.clear()
                 lines.extend(kept)
+
+    def heard_from(self, said: Said) -> None:
+        """Whom this message of a public place lets her call on there; a webhook is no account."""
+        if not said.webhook:
+            self.accounts.append((said.author, *said.others))
 
     def classify(self, said: Said, names) -> Heard:
         if said.mentions_her or said.replies_to_her:

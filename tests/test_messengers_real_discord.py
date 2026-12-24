@@ -671,6 +671,19 @@ class OpenToEveryone(RealDiscord):
             self.assertNotIn(gone, body["content"])
         self.assertEqual(reply.made["type"], dw.REPLY)
 
+    async def test_she_calls_on_who_wrote_in_the_channels_last_messages_and_on_nobody_else(self):
+        self.world.message(self.lobby, self.friend, "bye all")                     # before the 50 she asks for
+        for n in range(49):
+            self.world.message(self.lobby, self.owner, f"note {n}")
+        self.world.message(self.lobby, self.companion, "hello there")
+        await self.mention(self.lobby, self.stranger, "who was here?", answer="@mira_bot was, @kiri not")
+        [asked] = [r for r in self.world.requests if (r.method, r.path) == ("GET", f"/channels/{self.lobby}/messages")]
+        self.assertEqual({k: int(v) for k, v in asked.params.items()}, {"limit": 50, "before": int(self.said["id"])})
+        [reply] = self.world.her_messages(self.lobby)
+        self.assertEqual(reply.body["content"], f"<@{self.companion['id']}> was, @kiri not")
+        self.assertEqual(sorted(self.world.pinged(reply)["users"]),
+                         sorted([self.companion["id"], self.stranger["id"]]))
+
     async def test_the_budget_of_the_channel_holds(self):
         answered = [len(await self.mention(self.lobby, author, "hello", at=1000 + 60 * n))
                     for n, author in enumerate((self.stranger, self.friend, self.owner, self.stranger))]

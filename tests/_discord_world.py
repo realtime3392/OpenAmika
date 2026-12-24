@@ -329,6 +329,7 @@ class Request:
     status: int = 0
     made: dict = None
     at: float = 0.0
+    params: dict = dataclasses.field(default_factory=dict)      # of the address, after the "?"
 
 
 class _Exchange:
@@ -857,7 +858,8 @@ class DiscordWorld:
         headers = dict(kwargs.get("headers") or {})
         data = kwargs.get("data")
         body = json.loads(data) if isinstance(data, str) else None
-        request = Request(method, path, body, headers, at=asyncio.get_running_loop().time())
+        request = Request(method, path, body, headers, at=asyncio.get_running_loop().time(),
+                          params=dict(kwargs.get("params") or {}))
         self.requests.append(request)
         bucket, reset_after = self._bucket(request)
         status, answer, extra = self._answer(request, bucket, reset_after)
@@ -907,8 +909,10 @@ class DiscordWorld:
             if self.channels[cid].get("guild_id") and not (
                     self.permissions(cid, self.me["id"]) & READ_MESSAGE_HISTORY):
                 return 200, [], {}         # Discord answers with no messages, not with a refusal
-            kept = [m for mid, m in self.messages.items() if m["channel_id"] == cid and mid not in self.deleted]
-            return 200, sorted(kept, key=lambda m: int(m["id"]), reverse=True)[:50], {}
+            before, limit = request.params.get("before"), int(request.params.get("limit", 50))
+            kept = [m for mid, m in self.messages.items() if m["channel_id"] == cid and mid not in self.deleted
+                    and (before is None or int(mid) < int(before))]
+            return 200, sorted(kept, key=lambda m: int(m["id"]), reverse=True)[:limit], {}
         if found and method == "POST" and found.group(2) == "/messages":
             return self._create_message(found.group(1), request)
         self.unmodeled.append(f"{method} {path}")

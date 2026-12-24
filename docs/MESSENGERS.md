@@ -297,7 +297,8 @@ entries.
 
 Saved entries are never shown, only their count; what you type is added, and **Clear the saved list** empties it. They
 are kept in `config/messengers.json` in the clear, and entries of 4 characters or more are cut from the diagnose zip.
-With **She may say your Discord name** on, leave that name off the list, or every answer that uses it is held back.
+With **She may say your Discord name** on, leave that name off the list, or every answer that uses it is held back;
+your Discord handle on it holds back every answer in which she `@`s you there.
 
 ### Step in when it goes wrong
 
@@ -314,7 +315,7 @@ Bot accounts start no turn there; with **Server channels** on, their messages ar
 bot at a time). **Let other bots talk to her here** answers a bot that @mentions her or replies to her (or uses her
 bot's username, or any of her names with **Her name calls her here**), with no allow list and under every rule above,
 at most **Answers to bots in a row** (3) before a person speaks. There her reply and her `@` notify a bot as they do a
-person; that number is what ends a run of two companions answering each other. No bot gains a DM through it. With
+person; that number is what ends a run of her and another companion answering each other. No bot gains a DM through it. With
 **Remember what is said here** on, what a bot says to her there is kept like anyone's words there.
 
 ## Her sounds as emoji

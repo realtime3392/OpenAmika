@@ -65,7 +65,7 @@ from core import (CONFIG_PATH, LIMITS, TERMINAL_EVENTS, TITLES, TOOLS_PATH, Chim
                   never_said, owner_state, place_for, public_tag, public_text, public_view, replies_from, save_config,
                   sender_tag, sound_tags, she_answers, split_message, stored_listen, tools_enabled, turn_context,
                   names_her)
-from core import Budget, history_people, owner_id, unfinished, without_cursor  # noqa: E402
+from core import Budget, HISTORY_MESSAGES, history_people, owner_id, unfinished, without_cursor  # noqa: E402
 from advisors import (CHIME_ADVISORS, POST_ADVISORS, POST_LINE_CHARS, NoAdvice, in_words, named,  # noqa: E402
                       never_a_problem, never_chime, no_answer, no_answer_words, no_post_advisor, try_advisor,
                       unusable)
@@ -87,7 +87,6 @@ MENTIONS_MAX = 100                  # the most accounts one Discord message may 
 STREAM_QUIET_S = 2.0                # a bot's message is read once it was not edited for this long: some post a first
                                     # piece and edit it until the answer is whole (DiscordBot._finished)
 STREAM_MAX_S = 30.0                 # and at the latest this long after it was posted
-HISTORY_MESSAGES = 50               # how far back a channel's history says whom she may call on in a public place
 HISTORY_WAIT_S = 3.0                # and how long Discord may take to say it, before the turn goes on without
 HINT_EVERY_S = 3600                 # how often an unknown sender is told their id
 FEATURES_EVERY_S = 60               # how often a linked brain whose health answer could not be read is asked again
@@ -1973,7 +1972,9 @@ class DiscordBot(Bot):
         text = self._text(message) if self.listening else ""
         if text:
             room = self._room(message.channel.id, place)
-            room.record_bot(self._said(message, text, _person(message.author)))
+            said = self._said(message, text, _person(message.author))
+            room.record_bot(said)
+            room.heard_from(said)
 
     def _being_written(self, channel, place):
         """What bots are still writing in this channel (_finished), as it stands: it becomes a line of the room, or a
@@ -2045,10 +2046,13 @@ class DiscordBot(Bot):
         where = f"#{getattr(message.channel, 'name', message.channel.id)}"
         label, outbox = f"Discord {where} with @{message.author.name}", self.service.outbox
         yields = place.public and str(sender["id"]) != owner_id
-        heard, lines, spoke = Heard.ADDRESSED, (), None
+        heard, lines, spoke, before = Heard.ADDRESSED, (), None, ()
         entry_id = self._entry_id(message.channel)     # the counts of a forum's posts are the forum's
+        room = self._room(message.channel.id, place)         # what was said in this very channel or post
+        if place.public:
+            before = tuple(room.accounts)
+            room.heard_from(said)
         if self.listening:
-            room = self._room(message.channel.id, place)     # what was said in this very channel or post
             names, decider = self._names(message), self._decider(entry_id, place)
             lines = (*room.transcript(said.at), *self._being_written(message.channel, place))
             lines = lines[max(0, len(lines) - place.listen.context_messages):]
@@ -2164,18 +2168,20 @@ class DiscordBot(Bot):
                                               if owner_id and str(sender["id"]) == owner_id else None)
                                      if place.public else None))
         if place.public:
-            chat.present = functools.partial(self._present, message, place, said, lines, owner_id)
+            chat.present = functools.partial(self._present, message, place, said, before, owner_id,
+                                             (owner or {}).get("name", ""))
         # In a public place his own message is tagged [Discord: 他本人], with no name or handle (core.public_tag),
         # and anyone else's name and handle are data there, as on her background lines.
         tag = public_tag("discord", sender, owner_id) if place.public else sender_tag("discord", sender)
         return chat, f"{tag} {text}"
 
-    async def _present(self, message, place, said, lines, owner_id):
+    async def _present(self, message, place, said, before, owner_id, his_name=""):
         """Who she may call on in a public place (core.history_people): who wrote the message she answers or is
         mentioned in it, then the same of the channel's last HISTORY_MESSAGES messages, asked of Discord, so that a
-        restart of hers forgets nobody. Where Discord does not say (no permission to read the history, too slow),
-        the lines she heard herself stand in. A webhook is no account to ping and posts under any name, and an
-        ignored account is as if it never wrote. It never raises."""
+        restart of hers forgets nobody. Where Discord does not say (without permission it gives an empty history, or
+        it is too slow), the messages she heard there herself stand in (before: Room.accounts). A webhook is no account
+        to ping and posts under any name, a join or a pin is nobody's message, and an ignored account is as if it never
+        wrote. his_name: the display name of his she may say there. It never raises."""
         async def read():
             return [m async for m in message.channel.history(limit=HISTORY_MESSAGES, before=message)]
 
@@ -2184,18 +2190,23 @@ class DiscordBot(Bot):
         def ignored(user_id):
             return user_id in place.muted or self.quiet(entry_id, user_id)
 
-        present = [said.author, *said.others]
+        def hook_id(past):              # a reply to a webhook's message mentions the webhook
+            replied = self._replied(past)
+            return replied.author.id if getattr(replied, "webhook_id", None) is not None else None
+
+        present, history = [said.author, *said.others], []
         try:
-            for past in await asyncio.wait_for(read(), HISTORY_WAIT_S):
-                if past.webhook_id is None and not ignored(past.author.id):
-                    present += [_person(user) for user in (past.author, *past.mentions)]
+            history = await asyncio.wait_for(read(), HISTORY_WAIT_S)
+            before = [[_person(user) for user in (past.author, *past.mentions) if user.id != hook_id(past)]
+                      for past in reversed(history) if past.webhook_id is None
+                      and past.type in (discord.MessageType.default, discord.MessageType.reply)] if history else before
         except Exception as error:
             log.info(f"discord: the channel's history was not read ({type(error).__name__}); she may call on those "
                      "she heard there herself")
-        for line in reversed(lines):
-            if not line.webhook and not ignored(line.author["id"]):
-                present += [line.author, *line.others]
-        return history_people([p for p in present if p["id"] != me and not ignored(p["id"])], owner_id)
+        for accounts in reversed(before):
+            if not ignored(accounts[0]["id"]):
+                present += accounts
+        return history_people([p for p in present if p["id"] != me and not ignored(p["id"])], owner_id, his_name)
 
     def _may_start(self, turns, said, where):
         """This account may start a turn now, and the turn is counted (Place.per_person and the budgets the
