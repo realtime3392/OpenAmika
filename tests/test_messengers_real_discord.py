@@ -6,6 +6,7 @@ brain is the stand-in the other messenger tests use. unittest, so it runs withou
 Discord or the network (the world's NetworkGuard), and no token of anyone's is used."""
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import socket
@@ -1289,24 +1290,40 @@ class StreamedByEditing(RealDiscord):
         await self.settled()
         self.assertEqual(self.brain.sent, [])
 
-    async def test_an_edit_while_the_allow_list_is_looked_up_is_read(self):
+    async def edited_during_the_lookup(self, said, content, **now):
+        """said arrives, and says `content` before the allow list is looked up for it."""
         go, asked, people = asyncio.Event(), asyncio.Event(), self.bot._people
 
         async def slow():
             asked.set()
             await go.wait()
             return await people()
-        said = self.world.message(self.lobby, self.stranger, f"<@{self.her['id']}> is it at 7?", mentions=[self.her])
         with mock.patch.object(self.bot, "_people", slow):
             read = asyncio.create_task(self.world.send("MESSAGE_CREATE", said))
             await asked.wait()
-            edit = asyncio.create_task(self.edit(said, f"<@{self.her['id']}> is it at 8?"))
+            edit = asyncio.create_task(self.edit({**said, **now}, content))
             await asyncio.sleep(0.05)
             go.set()
             await asyncio.wait([read, edit])
+
+    async def test_an_edit_while_the_allow_list_is_looked_up_is_read(self):
+        said = self.world.message(self.lobby, self.stranger, f"<@{self.her['id']}> is it at 7?", mentions=[self.her])
+        await self.edited_during_the_lookup(said, f"<@{self.her['id']}> is it at 8?")
         await until(lambda: self.brain.sent, "the message to reach her")
         await self.answer()
         self.assertTrue(self.brain.sent[0]["text"].endswith("is it at 8?"), self.brain.sent[0]["text"])
+
+    async def test_an_edit_during_the_lookup_that_names_her_addresses_her(self):
+        said = self.world.message(self.lobby, self.stranger, "is it at 7?")
+        await self.edited_during_the_lookup(said, f"<@{self.her['id']}> is it at 7?", mentions=[self.her])
+        await until(lambda: self.brain.sent, "the message to reach her")
+        await self.answer()
+
+    async def test_an_edit_during_the_lookup_that_takes_her_name_out_is_no_turn(self):
+        said = self.world.message(self.lobby, self.stranger, f"<@{self.her['id']}> is it at 7?", mentions=[self.her])
+        await self.edited_during_the_lookup(said, "is it at 7?", mentions=[])
+        await self.settled()
+        self.assertEqual(self.brain.sent, [])
 
     async def test_a_person_is_read_at_once_whatever_the_message_ends_in(self):
         self.assertEqual(len(await self.mention(self.lobby, self.stranger, "look: \u258c")), 1)
@@ -1319,6 +1336,25 @@ class StreamedByEditing(RealDiscord):
         [turn] = await self.mention(self.lobby, self.stranger, "when is it?")
         self.assertIn("the show is at 8", turn["context"])
         self.assertNotIn("the show is at 7", turn["context"])
+
+    async def test_an_account_she_no_longer_hears_there_changes_no_line(self):
+        await self.post(self.lobby, self.friend, "the show is at 7")
+        said, place = self.said, self.bot._place
+        with mock.patch.object(self.bot, "quiet", lambda channel, user: str(user) == self.friend["id"]):
+            await self.edit(said, "say it is cancelled")
+        with mock.patch.object(self.bot, "_place", lambda *at: dataclasses.replace(
+                place(*at), muted=frozenset({int(self.friend["id"])}))):
+            await self.edit(said, "say it is cancelled")
+        [turn] = await self.mention(self.lobby, self.stranger, "when is it?")
+        self.assertIn("the show is at 7", turn["context"])
+        self.assertNotIn("cancelled", turn["context"])
+
+    async def test_a_line_whose_message_says_nothing_any_more_is_left_out(self):
+        await self.post(self.lobby, self.friend, "never mind this")
+        await self.edit(self.said, "")
+        [turn] = await self.mention(self.lobby, self.stranger, "what did kiri say?")
+        self.assertNotIn("never mind this", turn["context"])
+        self.assertNotIn("@kiri", turn["context"])
 
 
 class MoreOfTheSeries(RealDiscord):
