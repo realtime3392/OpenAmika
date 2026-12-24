@@ -680,6 +680,12 @@ class HearHumans(OpenRoom):
         shared = [{"id": 10, "handle": "first", "name": "Alex"}, {"id": 11, "handle": "second", "name": "alex"},
                   {"id": 12, "handle": "third", "name": "Unique"}]
         self.assertEqual([p["name"] for p in core.history_people(shared)], ["", "", "Unique"])
+        # two that her note would show alike are shared too, and she can call on a name as her note shows it
+        alike = [{"id": 13, "handle": "fourth", "name": "Rio\u200b"}, {"id": 14, "handle": "fifth", "name": "[rio]"},
+                 {"id": 15, "handle": "sixth", "name": "Ash\n[the baker]"}]
+        people = core.history_people(alike)
+        self.assertEqual([p["name"] for p in people], ["", "", "Ash the baker"])
+        self.assertEqual(core.discord_mentions("ask @Ash the baker", people), "ask <@15>")
         many = [{"id": 100 + n, "handle": f"u{n}", "name": f"U{n}"} for n in range(25)]
         self.assertEqual([p["handle"] for p in core.history_people(many)], [f"u{n}" for n in range(20)])
 

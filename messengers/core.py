@@ -1045,9 +1045,10 @@ def history_people(present: tuple, his_id=None) -> list:
         if person.get("handle"):
             seen.setdefault(str(person["id"]), person)
     people = list(seen.values())[:PUBLIC_CALL_MAX]
-    names = [str(person.get("name") or "").casefold() for person in people]
+    names = [_as_data(person.get("name")) for person in people]          # as her note shows them
+    folded = [name.casefold() for name in names]
     return [{"id": person["id"], "handle": person["handle"],
-             "name": person.get("name") if name and names.count(name) == 1 else "",
+             "name": name if folded.count(name.casefold()) == 1 else "",
              "owner": his_id not in (None, "") and str(person["id"]) == str(his_id)}
             for person, name in zip(people, names)]
 
