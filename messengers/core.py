@@ -2496,10 +2496,11 @@ class Room:
 
     def transcript(self, now: float) -> tuple:
         """The lines she is given with a message that arrives at `now`, oldest first: those not older than
-        context_max_age_s, each with how long before it was said (Said.ago, for _heard_block)."""
+        context_max_age_s, each with how long before it was said (Said.ago, for _heard_block). One whose message was
+        edited to say nothing is left out."""
         self._expire(now)
-        return tuple(dataclasses.replace(line, text=self.edits.get(line.id, line.text), ago=max(0.0, now - line.at))
-                     for line in self.lines)
+        return tuple(dataclasses.replace(line, text=text, ago=max(0.0, now - line.at))
+                     for line in self.lines if (text := self.edits.get(line.id, line.text)))
 
 
 class ChimeDecider:

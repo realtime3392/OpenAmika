@@ -1,8 +1,9 @@
 # Text her — Discord & Telegram
 
 `messengers/service.py` lets you text Amika from a Discord bot or a Telegram bot. **Words only**: no voice, no stage.
-Her quick line and her real reply arrive as two ordinary messages, the way a person texts twice. `launch.py` starts
-the service next to the speech gateway; its row on the launcher says which bots are online, or what needs a look.
+Her quick line and her real reply arrive as two ordinary messages, the way a person texts twice; a bot gets them as
+one. `launch.py` starts the service next to the speech gateway; its row on the launcher says which bots are online, or
+what needs a look.
 
 Everything is set on the Setup page → **Text her**, which saves to `config/messengers.json` on this PC. Out of the box
 she answers the people on her allow list: their DMs, and their @mentions in a server. Listening in server channels,

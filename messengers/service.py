@@ -1530,7 +1530,8 @@ class DiscordBot(Bot):
 
     def _edited(self, message):
         """A message was edited: one she waits for goes on (_finished), and one she holds as a line of its channel
-        says there what it says now. It is never a turn: she answers a message once."""
+        says there what it says now, unless she does not hear its account there any more. It is never a turn: she
+        answers a message once."""
         stream = self.streams.get(message.id)
         if stream is not None:
             stream.message = message
@@ -1539,7 +1540,11 @@ class DiscordBot(Bot):
         room = self.rooms.get(message.channel.id)
         if room is None:
             return
-        place, text = self._place(message.channel, message.guild), self._text(message)
+        place, user_id = self._place(message.channel, message.guild), message.author.id
+        if (place.deaf or user_id in place.muted or self.quiet(self._entry_id(message.channel), user_id)
+                or not (place.public or user_id in self.allowed)):
+            return
+        text = self._text(message)
         if place.max_chars:
             text = clipped(text, place.max_chars)
         room.edited(message.id, text)
@@ -1595,8 +1600,8 @@ class DiscordBot(Bot):
         if self._moved_on(epoch, message):
             return
         # Read after the wait: until its line is recorded nothing else follows an edit of it (_edited).
-        text = self._text(message)
-        if not text:
+        mentioned, text = self._mentions_her(message), self._text(message)
+        if not text or (in_server and not mentioned and not self.listening):
             return
         if place.max_chars:
             text = clipped(text, place.max_chars)
