@@ -15,7 +15,8 @@ Only programs on this PC may call it (local_callers_only): a request that names 
 Origin header (a web page), is refused, and each POST needs the header X-Build-F-Action: messengers and a JSON body.
 
 Text only: no TTS, no stage. A message from an allowed user becomes one brain turn; her quick line
-(surface) and her real reply (deep) go out as plain messages, split to the platform's limit. The turn is
+(surface) and her real reply (deep) go out as two messages, to a bot as one (Chat.one_message), split to the
+platform's limit. The turn is
 "protected" in the brain once her first message is delivered (what the first TTS audio does on stage).
 Turns she starts herself (a reflection making her speak first, a helper's result) reach the chat she last
 talked in. Her commands are serialized: one turn at a time, in the order the messages came, except that a
@@ -1937,6 +1938,19 @@ class DiscordBot(Bot):
             room = self._room(message.channel.id, place)
             room.record_bot(self._said(message, text, _person(message.author)))
 
+    def _being_written(self, channel, place):
+        """What bots are still writing in this channel (_finished), as it stands: it becomes a line of the room, or a
+        turn, once it is done, and whoever speaks before that is answered with it in the context. Only of accounts
+        she hears there, as in _on_message."""
+        entry_id, lines = self._entry_id(channel), []
+        for stream in self.streams.values():
+            message, user_id = stream.message, stream.message.author.id
+            if (message.channel.id == channel.id and user_id not in place.muted and not self.quiet(entry_id, user_id)
+                    and (place.public or (user_id in self.allowed and message.webhook_id is None))
+                    and (text := self._text(message))):
+                lines.append(self._said(message, text, _person(message.author)))
+        return lines
+
     def _room(self, channel_id, place):
         """This channel's Room, with the settings that hold there now: a Room outlives a start of the bot (start),
         and a save may have changed how many lines it keeps and for how long (Room.follow). A channel opened to
@@ -1999,7 +2013,8 @@ class DiscordBot(Bot):
         if self.listening:
             room = self._room(message.channel.id, place)     # what was said in this very channel or post
             names, decider = self._names(message), self._decider(entry_id, place)
-            lines = room.transcript(said.at)
+            lines = (*room.transcript(said.at), *self._being_written(message.channel, place))
+            lines = lines[max(0, len(lines) - place.listen.context_messages):]
             heard = room.classify(said, self._wake_names(message, place))
         turns = None                       # the count of this account's turns here, where a cap holds for it
         if place.per_person is not None and str(sender["id"]) != owner_id:
