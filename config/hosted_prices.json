@@ -8,9 +8,9 @@
       "provider": "Google Gemini API",
       "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
       "price_source": "Google Cloud Billing Catalog, service AEFD-7695-64FA (Gemini API): the standard text SKUs of each model. contrib/gemini-prices/update_gemini_prices.py reads them again.",
-      "price_page": "https://ai.google.dev/gemini-api/docs/pricing",
+      "price_page": "https://aistudio.google.com/docs/pricing",
       "price_date": "2026-11-22",
-      "notes": "Standard tier, text. Thinking is billed as output. Batch, flex and priority tiers, other input kinds, explicit cache storage and grounding are not priced here.",
+      "notes": "Standard tier, text. Thinking is billed as output. Batch, flex and priority tiers, other input kinds, explicit cache storage and grounding are not priced here. 'changes' are rates Google has announced, read on the price page on 2026-12-23: each names what changes from that day on. Google gives no time zone; the day starts at midnight UTC here. From 2027-01-12 input that a Gemini 4 model writes to its cache costs 1.25x. Google documents no count of written tokens in the usage object, so from then on all input not read from the cache is booked at cache_write: never too little, and up to 25 % too much on input that was not written. gemini-4-argon is deprecated: Google answers it with gemini-4-carbon, at that model's rates, and only for projects that already used it.",
       "thinking_tokens": 4096,
       "thinking_note": "These models think before they answer and count that thinking against max_tokens, without showing it. With her answer budgets alone they often spend all of it and say nothing, so this many tokens are added to each call's max_tokens. A model entry may carry its own figure.",
       "models": {
@@ -22,7 +22,15 @@
             "input": "4F40-96C8-648E",
             "cache_read": "A1C3-9773-AA71",
             "output": "C5EE-B267-EE7E"
-          }
+          },
+          "changes": [
+            {
+              "from": "2027-01-01",
+              "input": 1.5,
+              "cache_read": 0.15,
+              "output": 7.5
+            }
+          ]
         },
         "gemini-4-argon": {
           "input": 4.0,
@@ -32,7 +40,13 @@
             "input": "708F-91CD-F57A",
             "cache_read": "3BAA-2686-1015",
             "output": "1A3C-5BA0-2C48"
-          }
+          },
+          "changes": [
+            {
+              "from": "2027-01-12",
+              "cache_write": 5.0
+            }
+          ]
         },
         "gemini-4-carbon": {
           "input": 4.0,
@@ -42,7 +56,13 @@
             "input": "11A8-D415-F085",
             "cache_read": "928E-2F02-F602",
             "output": "0D64-5CF1-4B98"
-          }
+          },
+          "changes": [
+            {
+              "from": "2027-01-12",
+              "cache_write": 5.0
+            }
+          ]
         },
         "gemini-4-hydrogen": {
           "input": 1.5,
@@ -52,7 +72,13 @@
             "input": "C1CE-B525-5A70",
             "cache_read": "57EE-D308-69D7",
             "output": "EE44-9F76-4702"
-          }
+          },
+          "changes": [
+            {
+              "from": "2027-01-12",
+              "cache_write": 1.875
+            }
+          ]
         },
         "gemini-4-neon": {
           "input": 3.0,
@@ -62,7 +88,13 @@
             "input": "25D2-14F6-B4CC",
             "cache_read": "CACD-9ACC-DF95",
             "output": "2F66-38A2-E6E5"
-          }
+          },
+          "changes": [
+            {
+              "from": "2027-01-12",
+              "cache_write": 3.75
+            }
+          ]
         }
       }
     }

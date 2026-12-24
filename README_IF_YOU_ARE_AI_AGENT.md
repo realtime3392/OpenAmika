@@ -735,7 +735,10 @@ prompt: unlike Ollama, this transport cannot set the context window, so the serv
   `brain/f_prices.py`.
 - **Google's Gemini API** (`https://generativelanguage.googleapis.com/v1beta/openai`, with a key from Google AI
   Studio) neither reports a charge nor lists prices, so `config/hosted_prices.json` holds reviewed ones, by host and
-  model: `gemini-3.8-flash` and the four Gemini 4 models, at the standard text rates, thinking billed as output. They
+  model: `gemini-3.8-flash` and `gemini-4-argon`, `-carbon`, `-hydrogen` and `-neon`, at the standard text rates,
+  thinking billed as output. A row in a model's `changes` holds the rates announced from a day on (UTC); a call is
+  booked at those of its own day, and the reservation takes the dearest. Where a model has a `cache_write` rate, all
+  input not read from the cache is booked at it, because the usage object does not say how much was written. They
   are used as published prices are, on any entry that runs on that host; a published price wins. A model that is not
   in the table is booked at zero, `unreported`. The listed models think before they answer and count it against
   `max_tokens` without showing it, so the table also gives them a thinking budget (`thinking_tokens`, 4096) on top

@@ -9,11 +9,13 @@ Model Studio from the reviewed table in config/pricing.json, a local server char
   ``GET /models``). ``published_price`` reads one row of such a list, ``price_bound`` gives the figure reserved
   before a call, and ``price_cost`` prices a finished call from its usage object.
 - A *reviewed price*, for a hosted server that neither lists prices nor reports a charge (Google's Gemini API):
-  ``reviewed_model`` finds it in config/hosted_prices.json. It is used as a published one is.
+  ``reviewed_model`` finds it in config/hosted_prices.json. It is used as a published one is. It may have dated
+  ``changes``: the provider announced other rates from a day on, and a call is priced at those of its own day.
 
 Everything here is plain data and pure functions, in USD per million tokens, like the reviewed files. No I/O.
 """
 import math
+from datetime import date, timezone
 from urllib.parse import urlsplit
 
 # A published price in ticks per token: 10**10 ticks to the dollar (xAI), so 10**4 ticks per token is $1 a million.
@@ -68,12 +70,41 @@ def published_price(row):
     return price
 
 
+def _listed(entry):
+    """The rates of an entry in a config file, or None. ``cache_write`` is there only when the entry has one."""
+    rates = _rates(entry, {name: name for name in RATES})
+    written = _rate(entry.get("cache_write"))
+    if rates is not None and written is not None:
+        rates["cache_write"] = written
+    return rates
+
+
+def _changes(price, rows):
+    """The dated changes of a price, in order of their day, each with all of its rates: a row names only the rates
+    that change on that day. One without a valid day or rate is left out."""
+    dated, changes, current = [], [], price
+    for row in rows if isinstance(rows, list) else []:
+        try:
+            dated.append((date.fromisoformat(row["from"]).isoformat(), row))
+        except (KeyError, TypeError, ValueError):
+            pass
+    for day, row in sorted(dated, key=lambda change: change[0]):
+        rates = _listed({**current, **row})
+        if rates is not None:
+            current = {"from": day, **rates}
+            changes.append(current)
+    return changes
+
+
 def clean_price(entry):
     """A price as saved in a config file, checked: the same shape, or None."""
     fields = {name: name for name in RATES}
-    price = _rates(entry, fields) if isinstance(entry, dict) else None
+    price = _listed(entry) if isinstance(entry, dict) else None
     if price is None:
         return None
+    changes = _changes(price, entry.get("changes"))
+    if changes:
+        price["changes"] = changes
     long = entry.get("long_context")
     if isinstance(long, dict):
         rates, above = _rates(long, fields), _count(long.get("above"))
@@ -114,21 +145,28 @@ def billed_tokens(usage):
 
 
 def ceiling(price):
-    """The dearest input and output rate of a price: {"input", "output"}."""
-    tiers = [price] + ([price["long_context"]] if price.get("long_context") else [])
-    return {"input": max(max(tier["input"], tier["cache_read"]) for tier in tiers),
+    """The dearest input and output rate of a price, whatever the day: {"input", "output"}."""
+    tiers = [price] + price.get("changes", []) + ([price["long_context"]] if price.get("long_context") else [])
+    return {"input": max(max(tier["input"], tier["cache_read"], tier.get("cache_write", 0)) for tier in tiers),
             "output": max(tier["output"] for tier in tiers)}
 
 
-def price_cost(price, usage):
-    """(USD, basis) of a finished call at a price, from its usage object. The basis goes into the receipt: the token
-    counts and the rates that make the amount."""
+def _rates_at(price, at):
+    """The rates in force at a time (an aware datetime; None: before any change). A change starts at midnight UTC."""
+    day = at.astimezone(timezone.utc).date().isoformat() if at else ""
+    return next((change for change in reversed(price.get("changes", [])) if change["from"] <= day), price)
+
+
+def price_cost(price, usage, at=None):
+    """(USD, basis) of a call made at a time, from its usage object. The basis goes into the receipt: the token counts
+    and the rates that make the amount. No usage object here says how many tokens were written to a cache, so where
+    writing has its own rate (``cache_write``) all input that was not read from the cache is booked at it."""
     prompt, cached, output = billed_tokens(usage)
     long = price.get("long_context")
-    tier = long if long and prompt > long["above"] else price
-    cost = ((prompt - cached) * tier["input"] + cached * tier["cache_read"] + output * tier["output"]) / 1e6
+    tier = long if long and prompt > long["above"] else _rates_at(price, at)
+    cost = ((prompt - cached) * tier.get("cache_write", tier["input"]) + cached * tier["cache_read"] + output * tier["output"]) / 1e6
     return cost, {"prompt_tokens": prompt, "cached_tokens": cached, "output_tokens": output,
-                  "usd_per_million": {name: tier[name] for name in RATES}}
+                  "usd_per_million": {name: tier[name] for name in (*RATES, "cache_write") if name in tier}}
 
 
 def price_bound(price, body_bytes, max_tokens):
@@ -149,7 +187,12 @@ def _free(config):
 
 def _compat(config):
     price = config.get("price")
-    return {name: price[name] for name in RATES} if price else _free(config)
+    if not price:
+        return _free(config)
+    # These rates are set once and the process may run over a dated change: the dearest of each.
+    dated = [price] + price.get("changes", [])
+    return {"input": max(rates.get("cache_write", rates["input"]) for rates in dated),
+            **{name: max(rates[name] for rates in dated) for name in ("output", "cache_read")}}
 
 
 def _alibaba(config):

@@ -35,4 +35,12 @@ status 1.
 
 It asks `gcloud` for a short-lived access token, uses it for that run only, and stores and prints nothing of it.
 
+## Announced changes
+
+The catalog has no future prices (it refuses a time in the future). A change that Google has announced is entered by
+hand from its [price page](https://aistudio.google.com/docs/pricing), as a row in the model's `changes`: `from` (the
+day, counted in UTC) and the rates that change. The tool shows these rows and keeps them. Once the day has come, it
+drops the row and takes the catalog's rates; a rate that it does not read (`cache_write`) stays in the entry as it
+was, so check that one by hand when an input price changes.
+
 Tests: `tests/test_gemini_prices.py`.

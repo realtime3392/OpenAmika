@@ -12,7 +12,9 @@ the Cloud Billing API enabled:
 It asks gcloud for a short-lived access token, uses it for this run only, and stores and prints nothing of it. It
 prices the models already listed in the file; --model adds one. A model whose three standard text SKUs (input,
 cached input, output) are not all found is reported, nothing is written then (the file has one date for all of its
-prices), and the exit status is 1. Read the result before committing it: `git diff config/hosted_prices.json`.
+prices), and the exit status is 1. The catalog shows no future prices: an announced change ("changes" in the file) is
+kept until its day has come, and is entered by hand from Google's price page. Read the result before committing it:
+`git diff config/hosted_prices.json`.
 """
 import argparse
 import datetime
@@ -65,6 +67,17 @@ def rates_from_skus(skus, model):
     return {**{rate: price for rate, (price, _) in found.items()}, "skus": {rate: sku for rate, (_, sku) in found.items()}}, []
 
 
+def retire_changes(entry, today):
+    """An entry without the dated changes that have come. What they set stays, until the catalog's rates replace it."""
+    changes = sorted(entry.get("changes", []), key=lambda change: change["from"])
+    kept = {key: value for key, value in entry.items() if key != "changes"}
+    for change in changes:
+        if change["from"] <= today:
+            kept.update((key, value) for key, value in change.items() if key != "from")
+    coming = [change for change in changes if change["from"] > today]
+    return {**kept, "changes": coming} if coming else kept
+
+
 def fetch_skus(token, project):
     skus, page = [], ""
     while True:
@@ -101,11 +114,13 @@ def main():
             raise SystemExit("gcloud gave no access token: run `gcloud auth login` first")
         skus = fetch_skus(token, args.project)
     print(f"{len(skus)} SKUs read")
+    today = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
     changed, failed = False, False
     for model in sorted(set(server["models"]) | set(args.model)):
         rates, missing = rates_from_skus(skus, model)
         old = server["models"].get(model)
-        entry = {**(old or {}), **(rates or {})}        # what else an entry says (its own thinking_tokens) stays
+        # what else an entry says (its own thinking_tokens, a coming change) stays
+        entry = {**retire_changes(old or {}, today), **(rates or {})}
         if rates is None:
             failed = True
             print(f"{model}: NOT priced")
@@ -118,8 +133,9 @@ def main():
             before = "new" if old is None else f"was {old.get('input')} in, {old.get('cache_read')} cached, {old.get('output')} out"
             print(f"{model}: {rates['input']} in, {rates['cache_read']} cached, {rates['output']} out ({before})")
             server["models"][model] = entry
+        for change in entry.get("changes", []):
+            print(f"   announced, not in the catalog: {json.dumps(change)}")
     if changed and args.write and not failed:
-        today = datetime.date.today().isoformat()
         server["price_date"] = doc["snapshot_date"] = today
         FILE.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
         print(f"wrote {FILE}: read `git diff` before committing")

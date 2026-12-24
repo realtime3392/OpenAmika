@@ -605,8 +605,8 @@ class CompatClient(OpenRouterClient):
         charge = None if local else reported_charge(raw)
         source, basis = "local" if local else "unreported" if charge is None else "provider", None
         if source == "unreported" and receipt.get("price") and any(counts.values()):
-            # No charge in the answer, but the price is known: these token counts at that price.
-            charge, basis = price_cost(receipt["price"], raw)
+            # No charge in the answer, but the price is known: these token counts at the price of the call's day.
+            charge, basis = price_cost(receipt["price"], raw, datetime.fromisoformat(receipt["started_at"]))
             source = "price_table"
         receipt["raw_usage"] = dict(counts, cost=0.0 if charge is None else charge)
         usage = normalize_usage(receipt["raw_usage"], embedding=embedding)
