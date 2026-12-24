@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 # A published price in ticks per token: 10**10 ticks to the dollar (xAI), so 10**4 ticks per token is $1 a million.
 TICKS_PER_TOKEN_TO_USD_PER_MILLION = 1 / 10 ** 4
 RATES = ("input", "cache_read", "output")
+LISTED = (*RATES, "cache_write")        # what an entry in a config file may name
 _XAI_FIELDS = {"input": "prompt_text_token_price", "cache_read": "cached_prompt_text_token_price",
                "output": "completion_text_token_price"}
 MAX_RATE = 100_000.0          # USD per million tokens; anything above is not a price
@@ -71,11 +72,13 @@ def published_price(row):
 
 
 def _listed(entry):
-    """The rates of an entry in a config file, or None. ``cache_write`` is there only when the entry has one."""
+    """The rates of an entry in a config file, or None, also when one of them is not a rate. ``cache_write`` is there
+    only when the entry has one."""
+    if any(name in entry and _rate(entry[name]) is None for name in LISTED):
+        return None
     rates = _rates(entry, {name: name for name in RATES})
-    written = _rate(entry.get("cache_write"))
-    if rates is not None and written is not None:
-        rates["cache_write"] = written
+    if rates is not None and "cache_write" in entry:
+        rates["cache_write"] = _rate(entry["cache_write"])
     return rates
 
 
@@ -85,7 +88,8 @@ def _changes(price, rows):
     dated, changes, current = [], [], price
     for row in rows if isinstance(rows, list) else []:
         try:
-            dated.append((date.fromisoformat(row["from"]).isoformat(), row))
+            if any(name in row for name in LISTED):
+                dated.append((date.fromisoformat(row["from"]).isoformat(), row))
         except (KeyError, TypeError, ValueError):
             pass
     for day, row in sorted(dated, key=lambda change: change[0]):
@@ -166,7 +170,7 @@ def price_cost(price, usage, at=None):
     tier = long if long and prompt > long["above"] else _rates_at(price, at)
     cost = ((prompt - cached) * tier.get("cache_write", tier["input"]) + cached * tier["cache_read"] + output * tier["output"]) / 1e6
     return cost, {"prompt_tokens": prompt, "cached_tokens": cached, "output_tokens": output,
-                  "usd_per_million": {name: tier[name] for name in (*RATES, "cache_write") if name in tier}}
+                  "usd_per_million": {name: tier[name] for name in LISTED if name in tier}}
 
 
 def price_bound(price, body_bytes, max_tokens):

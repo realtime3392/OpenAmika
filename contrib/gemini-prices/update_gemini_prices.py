@@ -40,10 +40,10 @@ def usd_per_million(sku):
     try:
         expression = sku["pricingInfo"][0]["pricingExpression"]
         tiers = expression["tieredRates"]
-        if expression.get("usageUnit") != "count" or len(tiers) != 1:
+        if expression.get("usageUnit") != "count" or len(tiers) != 1 or tiers[0].get("startUsageAmount"):
             return None
         price = tiers[0]["unitPrice"]
-        if price.get("currencyCode", "USD") != "USD":
+        if price.get("currencyCode") != "USD":
             return None
         return round((int(price.get("units", 0)) + price.get("nanos", 0) / 1e9) * 1e6, 6)
     except (KeyError, IndexError, TypeError, ValueError):

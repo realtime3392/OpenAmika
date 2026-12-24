@@ -137,7 +137,8 @@ class DatedRateTests(unittest.TestCase):
     def test_a_change_names_only_what_changes_and_changes_add_up(self):
         price = clean_price({"input": 1, "cache_read": 0.1, "output": 2, "changes": [
             {"from": "2030-03-01", "output": 5}, {"from": "2030-02-01", "cache_write": 1.25},
-            {"from": "soon", "input": 9}, {"from": "2030-04-01", "input": "9"}, None]})
+            {"from": "soon", "input": 9}, {"from": "2030-04-01", "input": "9"},
+            {"from": "2030-04-01", "cache_write": "9"}, {"from": "2030-04-01", "cache_read": -1}, {"from": "2030-04-01"}, None]})
         self.assertEqual(price["changes"], [
             {"from": "2030-02-01", "input": 1.0, "cache_read": 0.1, "output": 2.0, "cache_write": 1.25},
             {"from": "2030-03-01", "input": 1.0, "cache_read": 0.1, "output": 5.0, "cache_write": 1.25}])
@@ -269,6 +270,11 @@ class CatalogToolTests(unittest.TestCase):
         euro = sku("x", "d", 1e-6)
         euro["pricingInfo"][0]["pricingExpression"]["tieredRates"][0]["unitPrice"]["currencyCode"] = "EUR"
         self.assertIsNone(tool.usd_per_million(euro))
+        unnamed, later = sku("x", "d", 1e-6), sku("x", "d", 1e-6)
+        del unnamed["pricingInfo"][0]["pricingExpression"]["tieredRates"][0]["unitPrice"]["currencyCode"]
+        later["pricingInfo"][0]["pricingExpression"]["tieredRates"][0]["startUsageAmount"] = 1000     # free up to there
+        self.assertIsNone(tool.usd_per_million(unnamed))
+        self.assertIsNone(tool.usd_per_million(later))
         self.assertIsNone(tool.usd_per_million({}))
 
     def test_it_writes_only_when_asked_and_only_when_every_model_was_priced(self):
